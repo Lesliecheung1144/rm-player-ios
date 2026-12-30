@@ -159,10 +159,15 @@ final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
                 current = exact
                 continue
             }
-            guard let children = try? fm.contentsOfDirectory(atPath: current.path),
-                  let match = children.first(where: {
-                      $0.lowercased() == part.lowercased()
-                  }) else {
+            guard let children = try? fm.contentsOfDirectory(atPath: current.path)
+            else { return nil }
+            let matches = children.filter {
+                $0.lowercased() == part.lowercased()
+            }
+            // Exact match was handled above. If several entries differ
+            // only by case, guessing could serve the wrong file
+            // (wrong voice/image), so refuse instead of picking one.
+            guard matches.count == 1, let match = matches.first else {
                 return nil
             }
             current = current.appendingPathComponent(match)
@@ -213,9 +218,13 @@ final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
     private func fail(_ task: WKURLSchemeTask, code: Int) {
         guard let url = task.request.url else { return }
         let body = Data("RMPlayer: \(code)".utf8)
+        // no-store even on errors: a cached 404 (or a cached file from
+        // a previously picked game at the same rmgame:// path) must
+        // never shadow the current folder's files.
         respond(task: task, url: url, status: code,
                 headers: ["Content-Type": "text/plain; charset=utf-8",
-                          "Content-Length": "\(body.count)"],
+                          "Content-Length": "\(body.count)",
+                          "Cache-Control": "no-store"],
                 body: body)
     }
 }

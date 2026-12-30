@@ -120,6 +120,24 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
     return /\/audio\//i.test(u) ||
       /\.(ogg|oga|m4a|mp3|wav|aac|opus|rpgmvo|rpgmvm|ogg_|m4a_)(\?|$)/i.test(u);
   }
+  // Save-slot probing (cheat menus / save managers XHR file1..99
+  // .rpgsave at startup) 404s by the hundred and would evict real
+  // errors from the ring buffer. Aggregate: one info line, then a
+  // running count every 50 probes. Real 404s stay error.
+  var __rmSaveProbe404 = 0;
+  function __rmLogHttp(kind, status, size, url) {
+    var tail = url.split('/').slice(-2).join('/');
+    if (status !== 200 && /\.rpgsave(\?|$)/i.test(url)) {
+      __rmSaveProbe404++;
+      if (__rmSaveProbe404 === 1 || __rmSaveProbe404 % 50 === 0) {
+        window.__rmDiag(kind + ' ' + status + ' save-probe .rpgsave x' +
+                        __rmSaveProbe404 + ' (aggregated)', 'info');
+      }
+      return;
+    }
+    window.__rmDiag(kind + ' ' + status + ' ' + size + 'B ' + tail,
+                    status === 200 ? 'info' : 'error');
+  }
   try {
     var XHR = window.XMLHttpRequest;
     if (XHR && XHR.prototype && !XHR.prototype.__rmDiagHooked) {
@@ -140,9 +158,7 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
                 ? xhr.response.byteLength
                 : (xhr.responseText ? xhr.responseText.length : 0);
             } catch (e) {}
-            window.__rmDiag('XHR ' + xhr.status + ' ' + size + 'B ' +
-                            xhr.__rmURL.split('/').slice(-2).join('/'),
-                            xhr.status === 200 ? 'info' : 'error');
+            __rmLogHttp('XHR', xhr.status, size, xhr.__rmURL);
           });
         }
         return origSend.apply(this, arguments);
@@ -156,9 +172,7 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
         var promise = origFetch.apply(this, arguments);
         promise.then(function(res) {
           if (res.status !== 200 || __rmIsAudioURL(url)) {
-            window.__rmDiag('fetch ' + res.status + ' ' +
-                            url.split('/').slice(-2).join('/'),
-                            res.status === 200 ? 'info' : 'error');
+            __rmLogHttp('fetch', res.status, 0, url);
           }
         }, function(err) {
           window.__rmDiag('fetch FAIL ' + url.split('/').slice(-2).join('/') +
@@ -279,17 +293,30 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
     return buffer;
   }
 
+  // Small clips (voice lines / SE, typically well under 512 KB)
+  // decode on the main thread: the single Worker is FIFO, so a voice
+  // line queued behind a multi-MB BGM decode would start hundreds of
+  // ms late -- after the dialogue already advanced -- and sound like
+  // a line from the wrong scene (observed on device 2026-12-30).
+  // Main-thread decode of a <=512 KB clip costs roughly 5-40 ms,
+  // less than one or two frames; large files (BGM) still go to the
+  // Worker so they never stall rendering.
+  var __rmSmallDecodeMaxBytes = 512 * 1024;
+
   function __rmDecodeOgg(ctx, data) {
     var copy = data instanceof ArrayBuffer ? data.slice(0)
       : new Uint8Array(data).buffer.slice(0);
     var t0 = performance.now();
-    var via = 'Vorbis-Worker';
-    return __rmDecodeInWorker(copy)
+    var small = copy.byteLength <= __rmSmallDecodeMaxBytes;
+    var via = small ? 'Vorbis-main-small' : 'Vorbis-Worker';
+    var first = small ? __rmDecodeOnMain(copy) : __rmDecodeInWorker(copy);
+    return first
       .catch(function(err) {
-        via = 'Vorbis-main';
-        window.__rmDiag('worker decode failed (' +
-          String(err && err.message || err) + '), retrying on main thread', 'warn');
-        return __rmDecodeOnMain(copy);
+        via = small ? 'Vorbis-Worker' : 'Vorbis-main';
+        window.__rmDiag((small ? 'main' : 'worker') + ' decode failed (' +
+          String(err && err.message || err) + '), retrying on ' +
+          (small ? 'worker' : 'main thread'), 'warn');
+        return small ? __rmDecodeInWorker(copy) : __rmDecodeOnMain(copy);
       })
       .then(function(decoded) {
         window.__rmDiag('decode OK via ' + via + ' ' +

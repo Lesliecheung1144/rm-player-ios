@@ -258,15 +258,24 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.3 build 4 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.3;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 4;") == 2)
+    check("version 1.4 build 5 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.4;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 5;") == 2)
     app_delegate = open(os.path.join(os.path.dirname(swift_path),
                                      "AppDelegate.swift"),
                         encoding="utf-8").read()
     check("playback audio session (silent-switch proof)",
           "setCategory(.playback" in app_delegate
           and "setActive(true)" in app_delegate)
+    handler = open(os.path.join(os.path.dirname(swift_path),
+                                "GameSchemeHandler.swift"),
+                   encoding="utf-8").read()
+    check("scheme handler no-store on success and error",
+          handler.count('"Cache-Control": "no-store"') >= 2)
+    check("game load bypasses HTTP cache (no cross-game shadowing)",
+          "reloadIgnoringLocalCacheData" in swift)
+    check("case-insensitive resolve refuses ambiguous matches",
+          "matches.count == 1" in handler)
     check("low-res toggle reloads", "confirmToggleLowRes" in swift
           and "webView.reload()" in swift)
     check("canvas fit left to engine (no canvas stretch rule)",
@@ -392,6 +401,7 @@ console.log(JSON.stringify({
 const fs = require('fs'), vm = require('vm');
 const script = fs.readFileSync(process.argv[2], 'utf8');
 const oggPath = process.argv[3], mode = process.argv[4];
+const largePath = process.argv[5];
 global.window = globalThis;
 class FakeBuffer {
   constructor(ch, len, rate) { this.numberOfChannels = ch; this.length = len;
@@ -458,6 +468,15 @@ eval(script);
     ctx.decodeAudioData(ab.slice(0),
       b => res('ok:' + b.length), e => res('err:' + e.message));
   });
+  if (largePath) {
+    const big = fs.readFileSync(largePath);
+    out.largeBytes = big.length;
+    const bab = big.buffer.slice(big.byteOffset, big.byteOffset + big.byteLength);
+    const bt0 = Date.now();
+    const bbuf = await ctx.decodeAudioData(bab.slice(0));
+    out.largeMs = Date.now() - bt0; out.largeLen = bbuf.length;
+  }
+  out.diag = (global.__rmDiagLog || []).map(e => e.msg);
   const wav = new Uint8Array([0x52,0x49,0x46,0x46,0,0,0,0]).buffer;
   const native = await ctx.decodeAudioData(wav);
   out.nativePassthrough = native.sampleRate;
@@ -474,12 +493,20 @@ eval(script);
                            check=True, timeout=30)
             check("ogg sample carries LOOPSTART comment (MV loop)",
                   b"LOOPSTART" in open(ogg, "rb").read())
+            big = os.path.join(td, "big.ogg")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+                            "-i", "anoisesrc=duration=30:amplitude=0.5",
+                            "-ar", "44100", "-ac", "2", "-c:a", "libvorbis",
+                            "-q:a", "10", big], check=True, timeout=60)
+            check("large ogg sample exceeds 512KB threshold",
+                  os.path.getsize(big) > 512 * 1024)
             scr = os.path.join(td, "vorbis.js"); har = os.path.join(td, "h.js")
             open(scr, "w", encoding="utf-8").write(vm_.group(1))
             open(har, "w", encoding="utf-8").write(harness)
             for mode in ("main", "worker"):
-                proc = subprocess.run(["node", har, scr, ogg, mode],
-                                      capture_output=True, text=True, timeout=60)
+                args = ["node", har, scr, ogg, mode] + ([big] if mode == "worker" else [])
+                proc = subprocess.run(args,
+                                      capture_output=True, text=True, timeout=120)
                 check(f"vorbis hook runs ({mode})", proc.returncode == 0)
                 if proc.returncode != 0:
                     print(proc.stderr[-2000:]); continue
@@ -497,6 +524,14 @@ eval(script);
                       r["callback"].startswith("ok:"))
                 check(f"non-ogg native passthrough ({mode})",
                       r["nativePassthrough"] == 48000)
+                diag = " | ".join(r.get("diag", []))
+                check(f"small ogg decodes on main thread, bypassing worker queue ({mode})",
+                      "decode OK via Vorbis-main-small" in diag)
+                if mode == "worker":
+                    print(f"  [worker] large {r['largeBytes']}B decode {r['largeMs']}ms")
+                    check("large ogg decodes in worker",
+                          "decode OK via Vorbis-Worker" in diag
+                          and r["largeLen"] > 44100 * 20)
 
     # --- full diagnostics: error capture, overlay, unlock, export ---
     if vm_ and m:
@@ -544,7 +579,7 @@ global.HTMLMediaElement = class { canPlayType(t) { return t.includes('mp4') ? 'm
 global.XMLHttpRequest = class {
   open(method, url) { this.__u = url; }
   addEventListener(t, f) { this.__f = f; }
-  send() { this.status = this.__u.includes('missing') ? 404 : 200;
+  send() { this.status = (this.__u.includes('missing') || this.__u.includes('.rpgsave')) ? 404 : 200;
            this.response = new ArrayBuffer(10); if (this.__f) this.__f(); }
 };
 global.fetch = url => Promise.resolve({ status: String(url).includes('gone') ? 404 : 200 });
@@ -560,6 +595,10 @@ eval(bootstrap);
   const xhr = new XMLHttpRequest(); xhr.open('GET', 'rmgame://game/audio/bgm/missing.m4a'); xhr.send();
   const xhr2 = new XMLHttpRequest(); xhr2.open('GET', 'rmgame://game/data/Map001.json'); xhr2.send();
   await fetch('rmgame://game/img/gone.png');
+  for (let i = 1; i <= 60; i++) {
+    const sx = new XMLHttpRequest();
+    sx.open('GET', 'rmgame://game/save/file' + i + '.rpgsave'); sx.send();
+  }
   const ctx = new AudioContext();
   global.WebAudio = { _context: ctx };
   let replayed = false;
@@ -571,6 +610,7 @@ eval(bootstrap);
   out.registered = (global.__rmAudioContexts || []).length;
   const log = global.__rmDiagLog;
   out.msgs = log.map(e => e.msg);
+  out.levels = log.map(e => e.level);
   out.exportText = global.__rmDiagExport();
   const div = body.children.find(c => c.style && c.style.cssText && c.style.cssText.includes('2147483646'));
   out.overlayFound = !!div;
@@ -604,7 +644,13 @@ eval(bootstrap);
                   and "console.warn: console careful" in msgs)
             check("XHR 404 audio recorded", "XHR 404" in msgs and "missing.m4a" in msgs)
             check("XHR 200 non-audio not logged", "Map001.json" not in msgs)
-            check("fetch 404 recorded", "fetch 404 img/gone.png" in msgs)
+            check("fetch 404 recorded", "fetch 404 0B img/gone.png" in msgs)
+            check("rpgsave probe 404s aggregated as info, not error spam",
+                  "save-probe .rpgsave x1 (aggregated)" in msgs
+                  and "save-probe .rpgsave x50 (aggregated)" in msgs
+                  and "file60.rpgsave" not in msgs
+                  and all(lv == "info" for m_, lv in zip(r["msgs"], r["levels"])
+                          if "save-probe" in m_))
             check("canPlayType native logged", "canPlayType native ogg=''" in msgs)
             check("ctx registered + created logged",
                   r["registered"] == 1 and "AudioContext created, state=interrupted" in msgs)

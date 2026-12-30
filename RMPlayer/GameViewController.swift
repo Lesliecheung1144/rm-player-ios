@@ -382,7 +382,11 @@ final class GameViewController: UIViewController,
         menuButton.isHidden = false
         virtualKeysView.isHidden = !virtualKeysEnabled
         refreshUserScripts()
-        webView.load(URLRequest(url: GameSchemeHandler.startURL))
+        // Same rmgame:// origin for every game: bypass the HTTP cache
+        // so a previously played game's files never shadow this one's.
+        // (Saves live in localStorage, untouched by cache policy.)
+        webView.load(URLRequest(url: GameSchemeHandler.startURL,
+                                cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
     // MARK: - Import / diagnostics UI
