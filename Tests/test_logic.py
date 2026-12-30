@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.9 build 10 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.9;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 10;") == 2)
+    check("version 1.10 build 11 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.10;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 11;") == 2)
     check("SaveBridge registered in project (4 refs)",
           pbx.count("SaveBridge.swift") >= 4)
     check("CheatMenuJS registered in project",
@@ -653,6 +653,7 @@ class FakeAudioContext {
   addEventListener(t, f) { this._l[t] = f; }
   resume() { this.state = 'running'; if (this._l.statechange) this._l.statechange();
              return Promise.resolve(); }
+  suspend() { this.state = 'suspended'; return Promise.resolve(); }
   createBuffer(ch, len, rate) { return { numberOfChannels: ch, length: len, sampleRate: rate,
     copyToChannel() {}, getChannelData: () => new Float32Array(len) }; }
   createBufferSource() { return { connect() {}, start() { global.__kicked = true; } }; }
@@ -787,6 +788,50 @@ eval(bootstrap);
   await new Promise(r => setTimeout(r, 400));
   out.retryCapCalls = resumeCalls;
   ctx.resume = realResume; ctx.state = 'running';
+  // Long background: resume() promise never settles. Timeout
+  // must fail the attempt, retry, and from attempt 3 cycle
+  // suspend()->resume() to unstick the interrupted context.
+  ctx.state = 'interrupted'; resumeCalls = 0; playCount = 0;
+  let suspendCalls = 0;
+  const realSuspend = ctx.suspend.bind(ctx);
+  ctx.suspend = () => { suspendCalls++; return realSuspend(); };
+  global.__rmResumeTimeoutMs = 50;
+  ctx.resume = () => { resumeCalls++;
+    if (resumeCalls < 3) return new Promise(() => {});
+    return realResume(); };
+  global.__rmResumeAudio('manual-menu');
+  await new Promise(r => setTimeout(r, 700));
+  out.timeoutResumeCalls = resumeCalls;
+  out.suspendCalls = suspendCalls;
+  out.timeoutRecovered = ctx.state === 'running' && playCount > 0;
+  ctx.resume = realResume; ctx.suspend = realSuspend;
+  global.__rmResumeTimeoutMs = 1500;
+  // Compat shims: engine error capture, DrillUp field fill,
+  // Drill save/load wrap, StorageManager.save direct-write.
+  global.Graphics = { printError(name, msg) {
+    out.printOrig = name + ': ' + msg; } };
+  global.SceneManager = { isGameActive: () => false,
+    onError(e) { out.onErrorOrig = e.message; } };
+  global.DrillUp = { g_COGS_time: 99 };
+  const lsStore = {};
+  global.localStorage = { setItem(k, v) { lsStore[k] = v; },
+    getItem(k) { return k in lsStore ? lsStore[k] : null; } };
+  global.StorageManager = {
+    drill_COGS_saveFile() { throw new TypeError('cogs save boom'); },
+    drill_COGS_loadFile() { throw new TypeError('cogs load boom'); },
+    webStorageKey(id) { return 'RPG File' + id; },
+    save() { throw new Error('quota boom'); } };
+  intervals.forEach(f => { try { f(); } catch (e) {} });
+  global.Graphics.printError('TypeError', 'print boom');
+  global.SceneManager.onError(new TypeError('scene boom'));
+  out.drillTimeKept = global.DrillUp.g_COGS_time;
+  out.drillDelay = global.DrillUp.g_COGS_saveTimeDelay;
+  out.drillSeqIsArray = Array.isArray(global.DrillUp.g_COGS_fileIdSeq);
+  out.cogsSave = global.StorageManager.drill_COGS_saveFile(1);
+  out.cogsLoad = global.StorageManager.drill_COGS_loadFile(1);
+  out.directSave = global.StorageManager.save(1, { a: 1 });
+  out.directKeyWritten = typeof lsStore['RPG File1'] === 'string'
+    && lsStore['RPG File1'].length > 0;
   out.registered = (global.__rmAudioContexts || []).length;
   const log = global.__rmDiagLog;
   out.msgs = log.map(e => e.msg);
@@ -869,6 +914,32 @@ eval(bootstrap);
             check("resume retries capped at 5 attempts",
                   r["retryCapCalls"] == 5
                   and "resume retries exhausted after 5 attempts" in msgs)
+            check("resume never settles: timeout + retry + suspend-resume recovers",
+                  r["timeoutResumeCalls"] == 3
+                  and r["suspendCalls"] >= 1
+                  and r["timeoutRecovered"]
+                  and "resume attempt 1 timeout after 50ms" in msgs
+                  and "suspend-resume attempt 3" in msgs
+                  and "suspend ok attempt 3" in msgs)
+            check("engine printError/onError captured with message + delegated",
+                  r["printOrig"] == "TypeError: print boom"
+                  and r["onErrorOrig"] == "scene boom"
+                  and "engine printError: TypeError: print boom" in msgs
+                  and "engine onError: TypeError: scene boom" in msgs)
+            check("DrillUp missing fields filled, existing kept",
+                  r["drillTimeKept"] == 99 and r["drillDelay"] == 60
+                  and r["drillSeqIsArray"]
+                  and "compat: DrillUp filled missing" in msgs
+                  and "g_COGS_saveTimeDelay=60" in msgs
+                  and "g_COGS_time=0" not in msgs)
+            check("Drill save/load wrapped: failure returns safe value",
+                  r["cogsSave"] is False and r["cogsLoad"] is None
+                  and "drill_COGS_saveFile FAIL TypeError: cogs save boom" in msgs
+                  and "drill_COGS_loadFile FAIL TypeError: cogs load boom" in msgs)
+            check("StorageManager.save throw falls back to direct shim write",
+                  r["directSave"] is True and r["directKeyWritten"]
+                  and "StorageManager.save FAIL Error: quota boom" in msgs
+                  and "direct save ok key=RPG File1" in msgs)
             check("replay skipped logged when no current Bgm",
                   "replay skipped (no current Bgm/Bgs" in msgs
                   and "force restart BGM name=Town" in msgs

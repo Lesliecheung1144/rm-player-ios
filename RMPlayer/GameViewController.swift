@@ -278,6 +278,7 @@ final class GameViewController: UIViewController,
       var __rmWasHidden = false;
       var __rmRecoveryGen = 0;
       var __rmRecoveryActive = false;
+      var __rmRecoveryStartedAt = 0;
       function __rmDiagLog(msg, level) {
         if (window.__rmDiag) window.__rmDiag(msg, level);
       }
@@ -500,16 +501,85 @@ final class GameViewController: UIViewController,
             __rmAttemptResume(gen, attempt + 1, true);
           }, wait);
         }
+        // Device log 2026-12-30 (v1.9): after a LONG background
+        // stay (~40s) resume() returned a promise that never
+        // settled -- no resolve, no reject -- so the recovery
+        // stayed "in flight" forever, dedupe swallowed every
+        // later signal, and the context sat in interrupted while
+        // SE/BGM decoded into silence. Short stays recovered
+        // fine. So every resume races a timeout; a timeout is a
+        // failure and retries with backoff (native session
+        // re-activated before each attempt, above). From the 3rd
+        // attempt, first suspend() then resume(): cycling the
+        // context through suspended unsticks an interrupted
+        // context whose resume alone hangs. suspend() can hang
+        // too, so it races its own shorter timeout and we resume
+        // regardless of its outcome.
+        var resumeTimeout = (typeof window.__rmResumeTimeoutMs ===
+          'number') ? window.__rmResumeTimeoutMs : 1500;
         stuck.forEach(function(ctx) {
-          try {
-            var p = ctx.resume();
-            if (p && p.then) {
-              p.then(function() { done(null); },
-                     function(e) { done(e); });
-            } else {
-              done(null);
+          var settled = false;
+          function settle(err) {
+            if (settled) return;
+            settled = true;
+            done(err);
+          }
+          function doResume() {
+            var timer = setTimeout(function() {
+              __rmDiagLog('audio: resume attempt ' + attempt +
+                ' timeout after ' + resumeTimeout + 'ms state=' +
+                ctx.state, 'error');
+              settle(new Error('resume timeout after ' +
+                resumeTimeout + 'ms'));
+            }, resumeTimeout);
+            try {
+              var p = ctx.resume();
+              if (p && p.then) {
+                p.then(function() {
+                         clearTimeout(timer); settle(null); },
+                       function(e) {
+                         clearTimeout(timer); settle(e); });
+              } else {
+                clearTimeout(timer);
+                settle(null);
+              }
+            } catch (e) { clearTimeout(timer); settle(e); }
+          }
+          if (attempt >= 3 && typeof ctx.suspend === 'function' &&
+              ctx.state !== 'suspended' && ctx.state !== 'closed') {
+            __rmDiagLog('audio: suspend-resume attempt ' + attempt +
+              ' state=' + ctx.state);
+            var suspendDone = false;
+            var suspendTimer = setTimeout(function() {
+              if (suspendDone) return;
+              suspendDone = true;
+              __rmDiagLog('audio: suspend timeout attempt ' +
+                attempt + ' state=' + ctx.state +
+                ', resuming anyway', 'warn');
+              doResume();
+            }, Math.min(800, resumeTimeout));
+            function afterSuspend(err) {
+              if (suspendDone) return;
+              suspendDone = true;
+              clearTimeout(suspendTimer);
+              __rmDiagLog('audio: suspend ' +
+                (err ? 'FAIL ' + err : 'ok') + ' attempt ' +
+                attempt + ' state=' + ctx.state +
+                ', now resume', err ? 'warn' : 'info');
+              doResume();
             }
-          } catch (e) { done(e); }
+            try {
+              var sp = ctx.suspend();
+              if (sp && sp.then) {
+                sp.then(function() { afterSuspend(null); },
+                        function(e) { afterSuspend(e); });
+              } else {
+                afterSuspend(null);
+              }
+            } catch (e) { afterSuspend(e); }
+          } else {
+            doResume();
+          }
         });
       }
       function resumeAudio(reason) {
@@ -529,14 +599,25 @@ final class GameViewController: UIViewController,
         // Dedupe bursts, but never swallow a signal that arrives
         // after a failed/exhausted recovery: only an in-flight
         // recovery absorbs duplicates (and logs them); manual
-        // always supersedes with a fresh generation.
-        if (__rmRecoveryActive && !manual) {
+        // always supersedes with a fresh generation. A recovery
+        // still "active" after 8s is wedged (e.g. a resume that
+        // never settled, pre-timeout builds) -- a fresh signal
+        // supersedes it instead of being deduped into silence.
+        if (__rmRecoveryActive && !manual &&
+            Date.now() - __rmRecoveryStartedAt < 8000) {
           __rmDiagLog('audio resume (' + reason +
             ') skipped duplicate (recovery in flight)');
           return;
         }
+        if (__rmRecoveryActive && !manual) {
+          __rmDiagLog('audio resume (' + reason +
+            ') superseding stale recovery (' +
+            (Date.now() - __rmRecoveryStartedAt) + 'ms old)',
+            'warn');
+        }
         var gen = ++__rmRecoveryGen;
         __rmRecoveryActive = true;
+        __rmRecoveryStartedAt = Date.now();
         __rmAudioNeedsReplay = true;
         __rmDiagLog('audio resume (' + reason + '): states=' +
           __rmCollectContexts().map(function(c) {
@@ -606,6 +687,172 @@ final class GameViewController: UIViewController,
           }
         } catch (e) {}
         if (tries > 200) clearInterval(timer);
+      }, 100);
+
+      // ---- Engine error capture + plugin compat shims ----
+      // Device log 2026-12-30 (v1.9): a crash showed only a stack
+      // (YEP error page console.errors the stack; Safari stacks
+      // carry no message), so the actual TypeError text never
+      // reached the diagnostics log. Hook the engine's own error
+      // entry points and log name+message before delegating.
+      // Same crash: Drill global-save delayed storage touched
+      // DrillUp.g_COGS_* fields that were never initialised in
+      // web mode. Fill only missing fields, and wrap the Drill
+      // save/load entry points so a global-save failure degrades
+      // to a log line instead of killing the game. Generic
+      // plugin compat, not game-specific. Polled because engine
+      // and plugins load after this document-start script, and
+      // plugins may replace SceneManager.onError after we wrap
+      // it (re-wrap if the function identity changes).
+      function __rmCompatLog(msg, level) { __rmDiagLog(msg, level); }
+      function __rmInstallCompat() {
+        var pending = false;
+        try {
+          var g = window.Graphics;
+          if (g && typeof g.printError === 'function') {
+            if (!g.printError.__rmWrapped) {
+              var origPrint = g.printError;
+              var wrappedPrint = function(name, message) {
+                __rmCompatLog('engine printError: ' +
+                  String(name || 'Error') + ': ' +
+                  String(message || '(no message)'), 'error');
+                return origPrint.apply(this, arguments);
+              };
+              wrappedPrint.__rmWrapped = true;
+              g.printError = wrappedPrint;
+            }
+          } else { pending = true; }
+        } catch (e) {}
+        try {
+          var sm = window.SceneManager;
+          if (sm && typeof sm.onError === 'function') {
+            if (!sm.onError.__rmWrapped) {
+              var origOnError = sm.onError;
+              var wrappedOnError = function(e) {
+                var head = 'unknown';
+                try {
+                  head = String((e && e.name) || 'Error') + ': ' +
+                    String((e && e.message) || e || '(no message)');
+                  if (e && e.stack) {
+                    head += ' | ' + String(e.stack).split('\n')
+                      .filter(function(l) { return l.trim(); })
+                      .slice(0, 3).join(' | ');
+                  }
+                } catch (e2) {}
+                __rmCompatLog('engine onError: ' + head, 'error');
+                return origOnError.apply(this, arguments);
+              };
+              wrappedOnError.__rmWrapped = true;
+              sm.onError = wrappedOnError;
+            }
+          } else { pending = true; }
+        } catch (e) {}
+        try {
+          var du = window.DrillUp;
+          if (du && typeof du === 'object') {
+            var filled = [];
+            if (du.g_COGS_time === undefined) {
+              du.g_COGS_time = 0; filled.push('g_COGS_time=0');
+            }
+            if (du.g_COGS_saveTimeDelay === undefined) {
+              du.g_COGS_saveTimeDelay = 60;
+              filled.push('g_COGS_saveTimeDelay=60');
+            }
+            if (du.g_COGS_fileIdSeq === undefined) {
+              du.g_COGS_fileIdSeq = [];
+              filled.push('g_COGS_fileIdSeq=[]');
+            }
+            if (filled.length) {
+              __rmCompatLog('compat: DrillUp filled missing ' +
+                filled.join(', '), 'warn');
+            }
+          }
+        } catch (e) {}
+        try {
+          var stm = window.StorageManager;
+          if (stm) {
+            [['drill_COGS_saveFile', false],
+             ['drill_COGS_saveData', false],
+             ['drill_COGS_loadFile', null],
+             ['drill_COGS_loadData', null]].forEach(function(pair) {
+              var fnName = pair[0], fallback = pair[1];
+              var orig = stm[fnName];
+              if (typeof orig === 'function' && !orig.__rmWrapped) {
+                var wrapped = function() {
+                  try {
+                    return orig.apply(this, arguments);
+                  } catch (e) {
+                    __rmCompatLog('compat: StorageManager.' +
+                      fnName + ' FAIL ' +
+                      String((e && e.name) || 'Error') + ': ' +
+                      String((e && e.message) || e) +
+                      ' (returning ' + fallback + ')', 'error');
+                    return fallback;
+                  }
+                };
+                wrapped.__rmWrapped = true;
+                stm[fnName] = wrapped;
+                __rmCompatLog('compat: wrapped StorageManager.' +
+                  fnName + ' with try/catch');
+              }
+            });
+            // "Save data too big!" is MV's size warning
+            // (compressed >= 200000 chars); MV still writes, and
+            // our localStorage shim never throws quota, so the
+            // warning alone is benign. But if save() itself
+            // throws (plugin hook, quota in a non-shim path),
+            // fall back to writing the compressed save straight
+            // through the shim instead of crashing the scene.
+            if (typeof stm.save === 'function' &&
+                !stm.save.__rmWrapped) {
+              var origSave = stm.save;
+              var wrappedSave = function(savefileId, contents) {
+                try {
+                  return origSave.apply(this, arguments);
+                } catch (e) {
+                  __rmCompatLog('compat: StorageManager.save FAIL ' +
+                    String((e && e.name) || 'Error') + ': ' +
+                    String((e && e.message) || e) +
+                    '; direct shim write', 'error');
+                  try {
+                    var key = (typeof stm.webStorageKey ===
+                      'function')
+                      ? stm.webStorageKey(savefileId)
+                      : 'RPG File' + savefileId;
+                    var json = (window.JsonEx &&
+                      typeof JsonEx.stringify === 'function')
+                      ? JsonEx.stringify(contents)
+                      : JSON.stringify(contents);
+                    var data = (window.LZString &&
+                      typeof LZString.compressToBase64 ===
+                        'function')
+                      ? LZString.compressToBase64(json) : json;
+                    window.localStorage.setItem(key, data);
+                    __rmCompatLog('compat: direct save ok key=' +
+                      key + ' ' + data.length + ' chars');
+                    return true;
+                  } catch (e2) {
+                    __rmCompatLog('compat: direct save FAIL ' +
+                      String((e2 && e2.message) || e2), 'error');
+                    return false;
+                  }
+                }
+              };
+              wrappedSave.__rmWrapped = true;
+              stm.save = wrappedSave;
+            }
+          } else { pending = true; }
+        } catch (e) {}
+        return pending;
+      }
+      var __rmCompatTries = 0;
+      var __rmCompatTimer = setInterval(function() {
+        __rmCompatTries++;
+        var pending = true;
+        try { pending = __rmInstallCompat(); } catch (e) {}
+        // Keep polling a while even after first install: plugins
+        // load late and may replace onError / add DrillUp fields.
+        if (__rmCompatTries > 600) clearInterval(__rmCompatTimer);
       }, 100);
 
       window.__rmKey = function(type, key, code, keyCode) {

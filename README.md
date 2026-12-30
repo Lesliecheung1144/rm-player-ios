@@ -7,7 +7,7 @@
 - Bundle ID：`com.leslie.rmplayer`
 - 最低 iOS 14，iPhone + iPad，横屏全屏
 - 未签名 IPA：用 LiveContainer 导入，不占签名位；也可用 TrollStore / 签名工具
-- 当前版本：1.9 (build 10)（覆盖导入时认这个版本号，确认真的换上了新版）
+- 当前版本：1.10 (build 11)（覆盖导入时认这个版本号，确认真的换上了新版）
 
 ## 使用步骤
 
@@ -56,7 +56,14 @@
   BGM 的 LOOPSTART 无缝循环由引擎读注释实现、不受影响。
   壳使用 playback 音频会话，不受静音键影响；首次触摸会解锁
   音频并重播当前 BGM。加密音频（.rpgmvo/.rpgmvm）由引擎解密后
-  交给解码器，明文 ogg/m4a 都能接住。
+  交给解码器，明文 ogg/m4a 都能接住。切后台再回来会自动恢复
+  声音（resume 超时重试、必要时 suspend 后再 resume）；长时间
+  切后台后仍无声时点 ☰「恢复声音」。
+- 插件兼容垫片：引擎报错（Graphics.printError / SceneManager.onError）
+  的 name+message 会记入诊断日志；Drill 全局存档延迟存储缺失的
+  DrillUp.g_COGS_* 字段自动补齐，其 save/load 失败只记日志不崩游戏。
+  「Save data too big!」只是 MV 的大小警告，存档桥不设配额，
+  存档仍会写入。
 - 依赖 NW.js / Node 的插件（`require('fs')` 等）在 iOS 壳里无法工作；
   纯网页插件一般没问题。
 - v1 只支持选文件夹，不支持导入 zip（几 GB 的 zip64 解压风险高，先不做）。
