@@ -283,20 +283,34 @@ def main():
     swift_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "..", "RMPlayer", "GameViewController.swift")
     swift = open(swift_path, encoding="utf-8").read()
-    m = re.search(r'func bootstrapJS\(fps: Bool, lowRes: Bool, diag: Bool,.*?previousTermination: String\) -> String \{.*?#\"\"\"(.*?)\"\"\"#',
+    m = re.search(r'func bootstrapJS\(fps: Bool,\s*resolutionMode: Int, diag: Bool,.*?previousTermination: String\) -> String \{.*?#\"\"\"(.*?)\"\"\"#',
                   swift, re.S)
     check("bootstrapJS template found", m is not None)
-    check("fps/lowRes persisted keys", '"fpsEnabled"' in swift
-          and '"lowResEnabled"' in swift)
+    check("fps/resolution persisted keys + legacy migration",
+          '"fpsEnabled"' in swift
+          and '"resolutionMode"' in swift
+          and '"lowResEnabled"' in swift
+          and "migrated" in swift)
+    check("v1.25 native overlays + keep awake + manual release",
+          "buildNativeOverlays" in swift
+          and "statsLabel" in swift and "diagTextView" in swift
+          and '"rmOverlay"' in swift
+          and "shellFootprintMB" in swift
+          and "phys_footprint" in swift
+          and "keepAwakeEnabled" in swift
+          and "isIdleTimerDisabled" in swift
+          and "releaseMemoryManually" in swift
+          and "复制精简日志（推荐）" in swift
+          and "复制完整日志" in swift)
     check("diag persisted key + menu + copy bridge",
-          '"diagEnabled"' in swift and "复制诊断日志" in swift
+          '"diagEnabled"' in swift and "复制精简日志" in swift
           and '"rmCopyLog"' in swift and "UIPasteboard" in swift)
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.24 build 25 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.24;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 25;") == 2)
+    check("version 1.25 build 26 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.25;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 26;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -311,7 +325,7 @@ def main():
           "__rmImageCachePixelLimit" in swift
           and "GC_MAX_IDLE" in swift
           and "textureGC" in swift
-          and "图片很多，建议开启" in swift
+          and "图片很多，建议" in swift
           and "lastImageFileCount" in swift)
     check("audio: native ack receipts + numbered triggers",
           "audio JS ack" in swift
@@ -403,8 +417,8 @@ def main():
     check("case-insensitive resolve refuses ambiguous matches",
           "matches.count == 1" in handler)
     check("low-res toggle flushes saves + cache-bypass load + logs",
-          "confirmToggleLowRes" in swift
-          and "low-res toggle on=" in swift
+          "confirmResolutionMode" in swift
+          and "resolution mode ->" in swift
           and "low-res DPR clamp FAIL" in swift
           and "didFailProvisionalNavigation" in swift)
     check("virtual keys: Input names + native ack logging",
@@ -495,15 +509,16 @@ def main():
           and "silent-reload prompt skipped" not in swift)
     check("memory v1.18: canvas cap + map temp tier + recovery hints",
           "__rmCanvasCapScale" in swift
-          and "960 * 540" in swift
+          and "__rmCanvasBudgetW" in swift
+          and "640 : 960" in swift
           and "Graphics._updateRealScale" in swift
           and "renderer.resize" in swift
           and "750000" in swift
           and "loadMapData-pre" in swift
           and "loadMapData-restore" in swift
           and "__rmSetImageCacheLimit" in swift
-          and "关掉诊断日志覆盖层" in swift
-          and "保持低清模式开启" in swift
+          and "关掉诊断日志浮层" in swift
+          and "切到超低清 640×360" in swift
           and "存档后重新进入" in swift)
     check("overlay toggles: ack + bootstrap fallback + documentElement",
           "setOverlay" in swift and "missing" in swift
@@ -520,7 +535,7 @@ const template = fs.readFileSync(process.argv[2], 'utf8');
 function run(fps, lowRes, withGraphics) {
   const js = template
     .replace('\\#(fps ? "true" : "false")', String(fps))
-    .replace('\\#(lowRes ? "true" : "false")', String(lowRes))
+    .replace('\\#(resolutionMode)', String(lowRes))
     .replace('\\#(diag ? "true" : "false")', 'false')
     .replace('\\#(physicalMemoryMB)', '6144')
     .replace('\\#(imageFileCount)', '58000')
@@ -546,6 +561,12 @@ function run(fps, lowRes, withGraphics) {
     dispatchEvent: e => { (global.__dispatched = global.__dispatched || []).push(['doc', e.type, e.keyCode]); return true; },
   };
   global.performance = { now: () => now };
+  global.__overlayMsgs = [];
+  global.__rmDiagLog = [];
+  global.__rmDiag = (msg, level) => global.__rmDiagLog.push(
+    { t: 0, level: level || 'info', msg: String(msg) });
+  global.webkit = { messageHandlers: { rmOverlay: {
+    postMessage: (m) => global.__overlayMsgs.push(m) } } };
   global.requestAnimationFrame = cb => { rafCb = cb; return 1; };
   global.cancelAnimationFrame = () => { rafCb = null; };
   global.setInterval = (f) => { intervals.push(f); return intervals.length; };
@@ -568,16 +589,18 @@ function run(fps, lowRes, withGraphics) {
     c => c.style && c.style.cssText && c.style.cssText.includes('z-index'));
   out.divCount = fpsDivs().length;
   out.viewport = global.__metas[0].content;
-  if (fpsDivs().length) {
-    out.css = fpsDivs()[0].style.cssText;
-    // simulate ~60fps for 600ms of rAF timestamps
-    for (let t = 1000 / 60; t <= 600; t += 1000 / 60) {
-      now = t; const cb = rafCb; rafCb = null; if (cb) cb(t);
-    }
-    out.fpsText = fpsDivs()[0].textContent;
-    global.__rmSetFps(false);
-    out.divCountAfterOff = fpsDivs().length;
+  // v1.25: FPS goes to the native overlay bridge, no div.
+  // Simulate ~60fps for 1200ms of rAF timestamps so at
+  // least one 1s stats post fires.
+  for (let t = 1000 / 60; t <= 1200; t += 1000 / 60) {
+    now = t; const cb = rafCb; rafCb = null; if (cb) cb(t);
   }
+  out.statsMsgs = global.__overlayMsgs.filter(m => m.type === 'stats');
+  out.fpsText = out.statsMsgs.length
+    ? out.statsMsgs[out.statsMsgs.length - 1].fps + ' FPS' : '';
+  out.memEstimate = global.__rmMemoryEstimate();
+  global.__rmSetFps(false);
+  out.divCountAfterOff = fpsDivs().length;
   global.Input = { _currentState: {}, _latestButton: null,
     _pressedTime: 0,
     keyMapper: {13:'ok',90:'ok',32:'ok',88:'cancel',27:'escape',
@@ -629,8 +652,9 @@ function run(fps, lowRes, withGraphics) {
   out.fpsDivsAfterToggle = fpsDivs().length;
   global.__rmSetFps(false);
   out.diagAck = global.__rmSetDiag(true);
-  const diagDivs = body.children.filter(c => c.innerHTML);
-  out.diagPlaceholder = diagDivs.length ? diagDivs[diagDivs.length-1].innerHTML : '';
+  const diagMsgs = global.__overlayMsgs.filter(m => m.type === 'diag' && m.on);
+  out.diagPlaceholder = diagMsgs.length
+    ? JSON.stringify(diagMsgs[diagMsgs.length - 1].lines) : '';
   global.__rmSetDiag(false);
   // fallback BGM player: direct to destination
   out.fallbackResult = null;
@@ -685,15 +709,17 @@ function run(fps, lowRes, withGraphics) {
   }
   return out;
 }
-const rOn = run(true, true, true);
-const rOff = run(false, false, false);
+const rOn = run(true, 1, true);
+const rOff = run(false, 0, false);
+const rUltra = run(true, 2, true);
 Promise.resolve(rOn.fallbackPromise)
   .then(() => new Promise(r => setTimeout(r, 120)))
   .then(() => {
   rOn.okAfterUpLater = global.Input._currentState.ok;
   rOn.okLatestLater = global.Input._latestButton;
   delete rOn.fallbackPromise; delete rOff.fallbackPromise;
-  console.log(JSON.stringify({ lowResOn: rOn, lowResOff: rOff }));
+  console.log(JSON.stringify({ lowResOn: rOn, lowResOff: rOff,
+                               ultra: rUltra }));
 });
 '''
         import subprocess, tempfile
@@ -708,19 +734,20 @@ Promise.resolve(rOn.fallbackPromise)
         if proc.returncode == 0:
             res = json.loads(proc.stdout.strip().splitlines()[-1])
             on, off = res["lowResOn"], res["lowResOff"]
+            ultra = res["ultra"]
             check("low-res clamps DPR to 1", on["dpr"] == 1)
             check("low-res off keeps DPR", off["dpr"] == 3)
-            check("fps div shown by default-on", on["divCount"] == 1)
-            check("fps div topmost + touch-through",
-                  "z-index:2147483647" in on["css"]
-                  and "pointer-events:none" in on["css"])
-            check("fps top-center (clear of Dynamic Island + menu)",
-                  "left:50%" in on["css"]
-                  and "transform:translateX(-50%)" in on["css"]
-                  and "env(safe-area-inset-top" in on["css"])
+            check("fps native overlay: no JS div, stats posted",
+                  on["divCount"] == 0 and len(on["statsMsgs"]) >= 1
+                  and "cacheMB" in on["statsMsgs"][-1])
             check("fps counts ~60", on["fpsText"] in ("59 FPS", "60 FPS", "61 FPS"))
-            check("fps toggle off removes div", on["divCountAfterOff"] == 0)
-            check("fps off by default", off["divCount"] == 0)
+            check("fps toggle off: still no div",
+                  on["divCountAfterOff"] == 0)
+            check("fps off by default: no stats",
+                  off["divCount"] == 0 and off["statsMsgs"] == [])
+            check("memory estimate shape",
+                  "cacheMB" in on["memEstimate"]
+                  and "canvasMB" in on["memEstimate"])
             check("viewport-fit=cover forced (safe-area env works)",
                   "viewport-fit=cover" in on["viewport"])
             check("virtual key writes Input state, held until keyup",
@@ -752,11 +779,11 @@ Promise.resolve(rOn.fallbackPromise)
                   and on["cancelTriggered"] is True)
             check("fallback BGM player plays direct to destination",
                   on["fallbackResult"] is True)
-            check("overlay toggles ack + show immediately",
+            check("overlay toggles ack + native diag lines",
                   on["fpsAck"] == "fps on"
-                  and on["fpsDivsAfterToggle"] >= 1
+                  and on["fpsDivsAfterToggle"] == 0
                   and on["diagAck"] == "diag on"
-                  and "诊断日志已开启" in on["diagPlaceholder"])
+                  and "diagnostics overlay on" in on["diagPlaceholder"])
             check("pixi renderer dropped to 1x + logical resize",
                   on["rendererResized"] == [1440, 1008])
             check("canvas cap: 816x624 untouched, 1440x1008 capped",
@@ -768,6 +795,13 @@ Promise.resolve(rOn.fallbackPromise)
                   on["mapTempLimit"] == 750000
                   and on["mapAudioBuffersAfterPre"] == 0
                   and on["mapRestoredLimit"] == 1500000)
+            check("ultra-low: DPR clamp + 640x360 canvas cap",
+                  ultra["dpr"] == 1
+                  and 0.38 < ultra["canvasCapBig"] < 0.41
+                  and ultra["canvasCapDefault"] < 1)
+            check("ultra-low: map temp 500k, restore 1.2M",
+                  ultra["mapTempLimit"] == 500000
+                  and ultra["mapRestoredLimit"] == 1200000)
 
 
     # --- Vorbis decodeAudioData polyfill under node, real ogg ---
@@ -928,7 +962,7 @@ const fs = require('fs');
 const vorbis = fs.readFileSync(process.argv[2], 'utf8');
 const bootstrap = fs.readFileSync(process.argv[3], 'utf8')
   .replace('\\#(fps ? "true" : "false")', 'false')
-  .replace('\\#(lowRes ? "true" : "false")', 'false')
+  .replace('\\#(resolutionMode)', '0')
   .replace('\\#(diag ? "true" : "false")', 'true')
   .replace('\\#(physicalMemoryMB)', '6144')
   .replace('\\#(imageFileCount)', '58000')
@@ -1183,6 +1217,12 @@ eval(bootstrap);
   out.msgs = log.map(e => e.msg);
   out.levels = log.map(e => e.level);
   out.exportText = global.__rmDiagExport();
+  // compact export folding: duplicate warn x3 + long line
+  global.__rmDiag('dup warn for compact', 'warn');
+  global.__rmDiag('dup warn for compact', 'warn');
+  global.__rmDiag('dup warn for compact', 'warn');
+  global.__rmDiag('x'.repeat(400), 'error');
+  out.compactText = global.__rmDiagExportCompact();
   const div = body.children.find(c => c.style && c.style.cssText && c.style.cssText.includes('2147483646'));
   out.overlayFound = !!div;
   out.overlayHTML = div ? div.innerHTML : '';
@@ -1327,6 +1367,12 @@ eval(bootstrap);
             check("export assembles timestamped lines",
                   "[1.2s][error] onerror: boom" in r["exportText"]
                   and "[info]" in r["exportText"])
+            check("compact export folds duplicates + truncates",
+                  "dup warn for compact  ×3" in r["compactText"]
+                  and r["compactText"].count("dup warn for compact") == 4
+                  and "error/warn（重复折叠）" in r["compactText"]
+                  and "最后 50 条" in r["compactText"]
+                  and "x" * 300 not in r["compactText"])
 
     # --- Save bridge localStorage shim under node ---
     save_swift = open(os.path.join(
@@ -1726,6 +1772,8 @@ global.__rmDiagLog = function(m) { logs.push(String(m)); };
 global.__rmPhysicalMemoryMB = 5663;
 global.__rmImageFileCount = 2473;
 global.__rmLowRes = false;
+global.__rmUltraLowRes = false;
+global.__rmResolutionMode = 0;
 const intervals = [];
 const realSetInterval = setInterval;
 global.setInterval = function(fn) { intervals.push(fn); return 0; };
@@ -2157,7 +2205,7 @@ setTimeout(() => {
         body = mm.group(1)
         if is_boot:
             body = (body.replace('\\#(fps ? "true" : "false")', 'false')
-                        .replace('\\#(lowRes ? "true" : "false")', 'false')
+                        .replace('\\#(resolutionMode)', '0')
                         .replace('\\#(diag ? "true" : "false")', 'false')
                         .replace('\\#(physicalMemoryMB)', '6144')
                         .replace('\\#(imageFileCount)', '58000')

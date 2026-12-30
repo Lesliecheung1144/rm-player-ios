@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import UIKit
 import WebKit
 import UniformTypeIdentifiers
@@ -40,6 +41,21 @@ final class GameViewController: UIViewController,
     private var pendingAlerts: [(label: String,
                                  alert: UIAlertController)] = []
     private var alertQueueDrainScheduled = false
+    // Native overlays (v1.25): JS div overlays kept getting
+    // covered by the game canvas after a restart/reload and
+    // needed re-toggling. Native views sit above the
+    // WKWebView, so nothing in the page can cover them, and
+    // their visibility is driven purely by the persisted
+    // toggles -- reloads and WebContent kills cannot lose
+    // them. JS only feeds data over the rmOverlay bridge.
+    private var statsLabel: UILabel!
+    private var diagTextView: UITextView!
+    private var statsTimer: Timer?
+    private var isGameRunning = false
+    private var lastJSFps: Int?
+    private var lastJSFpsAt: Date?
+    private var lastJSCacheMB: Double?
+    private var lastJSCanvasMB: Double?
 
     private var virtualKeysEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "virtualKeysEnabled") }
@@ -51,9 +67,56 @@ final class GameViewController: UIViewController,
         set { UserDefaults.standard.set(newValue, forKey: "fpsEnabled") }
     }
 
-    private var lowResEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: "lowResEnabled") }
-        set { UserDefaults.standard.set(newValue, forKey: "lowResEnabled") }
+    /// Three-tier render quality (v1.25): 0 = original,
+    /// 1 = low (960x540 canvas budget), 2 = ultra-low
+    /// (640x360 budget + tighter cache/GC tiers in JS).
+    /// Migrates the old lowResEnabled bool on first read:
+    /// true -> low, false/absent -> original. The legacy
+    /// key is kept in sync so a downgrade to <=1.24 still
+    /// honours low/ultra as plain low-res.
+    private var resolutionMode: Int {
+        get {
+            let defaults = UserDefaults.standard
+            if let stored = defaults.object(
+                forKey: "resolutionMode") as? Int {
+                return min(max(stored, 0), 2)
+            }
+            let migrated = defaults.bool(
+                forKey: "lowResEnabled") ? 1 : 0
+            defaults.set(migrated, forKey: "resolutionMode")
+            return migrated
+        }
+        set {
+            let mode = min(max(newValue, 0), 2)
+            UserDefaults.standard.set(mode,
+                                      forKey: "resolutionMode")
+            UserDefaults.standard.set(mode > 0,
+                                      forKey: "lowResEnabled")
+        }
+    }
+
+    private var lowResEnabled: Bool { resolutionMode > 0 }
+
+    private var resolutionModeName: String {
+        switch resolutionMode {
+        case 1: return "低清 960×540"
+        case 2: return "超低清 640×360"
+        default: return "原画"
+        }
+    }
+
+    /// Keep the screen awake while a game runs (v1.25).
+    /// Default ON: a long CG/dialogue with no touches used
+    /// to dim/lock the phone mid-scene.
+    private var keepAwakeEnabled: Bool {
+        get {
+            UserDefaults.standard.object(
+                forKey: "keepAwakeEnabled") as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue,
+                                      forKey: "keepAwakeEnabled")
+        }
     }
 
     private var diagEnabled: Bool {
@@ -124,6 +187,8 @@ final class GameViewController: UIViewController,
         buildImportView()
         buildMenuButton()
         buildVirtualKeys()
+        buildNativeOverlays()
+        applyKeepAwake()
 
         if let root = GameStore.shared.restoreGameRoot(),
            FileManager.default.fileExists(
@@ -156,6 +221,9 @@ final class GameViewController: UIViewController,
         // and again after a successful resume (device hand-back
         // needs both sides, in order).
         config.userContentController.add(self, name: "rmAudio")
+        // JS -> native bridge for the native FPS/memory label
+        // and diagnostics overlay (v1.25; see buildNativeOverlays).
+        config.userContentController.add(self, name: "rmOverlay")
 
         webView = WKWebView(frame: view.bounds, configuration: config)
         refreshUserScripts()
@@ -231,7 +299,7 @@ final class GameViewController: UIViewController,
                               name: "bootstrap",
                               source: Self.bootstrapJS(
                               fps: fpsEnabled,
-                              lowRes: lowResEnabled,
+                              resolutionMode: resolutionMode,
                               diag: diagEnabled,
                               physicalMemoryMB: Int(
                                   ProcessInfo.processInfo.physicalMemory
@@ -257,7 +325,8 @@ final class GameViewController: UIViewController,
     /// Injected before game scripts run: low-res DPR clamp, viewport/
     /// scroll locks, audio unlock on first touch, MZ/MV focus patch,
     /// virtual-key bridge, FPS overlay.
-    private static func bootstrapJS(fps: Bool, lowRes: Bool, diag: Bool,
+    private static func bootstrapJS(fps: Bool,
+                                    resolutionMode: Int, diag: Bool,
                                     physicalMemoryMB: Int,
                                     imageFileCount: Int,
                                     previousTermination: String) -> String {
@@ -279,7 +348,9 @@ final class GameViewController: UIViewController,
       window.__rmBootstrapInstalled = true;
       try {
       var __rmFpsDefault = \#(fps ? "true" : "false");
-      var __rmLowRes = \#(lowRes ? "true" : "false");
+      var __rmResolutionMode = \#(resolutionMode);
+      var __rmLowRes = __rmResolutionMode > 0;
+      var __rmUltraLowRes = __rmResolutionMode >= 2;
       var __rmDiagDefault = \#(diag ? "true" : "false");
       var __rmPhysicalMemoryMB = \#(physicalMemoryMB);
       var __rmImageFileCount = \#(imageFileCount);
@@ -598,7 +669,7 @@ final class GameViewController: UIViewController,
         window.__rmDiag('shell: previous termination=' +
           __rmPreviousTermination + ' physicalMemoryMB=' +
           __rmPhysicalMemoryMB + ' imgFiles=' + __rmImageFileCount +
-          ' lowRes=' + __rmLowRes);
+          ' resolutionMode=' + __rmResolutionMode);
       }
 
       // Low-res mode: clamp devicePixelRatio to 1 before any game
@@ -611,7 +682,9 @@ final class GameViewController: UIViewController,
             get: function() { return 1; }, configurable: true
           });
           if (window.__rmDiag) {
-            window.__rmDiag('low-res: devicePixelRatio clamped to 1');
+            window.__rmDiag((__rmUltraLowRes ? 'ultra-low-res'
+                             : 'low-res') +
+              ': devicePixelRatio clamped to 1');
           }
         } catch (e) {
           if (window.__rmDiag) {
@@ -1518,7 +1591,19 @@ final class GameViewController: UIViewController,
           // frames are large, so cap harder still. Gentle
           // truncate only -- no downsampling/queue (v1.15
           // tiling regression).
-          limit = Math.min(limit, 1500000);
+          // Ultra-low (v1.25): 1.2M, not lower. One
+          // 1440x1008 sequence frame is ~1.45M pixels, so
+          // a permanent cap far below that evicts the
+          // frame being shown and thrashes decode/reload
+          // every animation step; 1.2M keeps roughly the
+          // current frame while shedding older ones.
+          limit = Math.min(limit,
+                           __rmUltraLowRes ? 1200000 : 1500000);
+        } else if (__rmUltraLowRes) {
+          // Normal games in ultra-low: still cap well
+          // under the engine default, no thrash risk at
+          // ordinary 816x624 frame sizes.
+          limit = Math.min(limit, 4000000);
         }
         return limit;
       }
@@ -1532,10 +1617,18 @@ final class GameViewController: UIViewController,
       // untouched (downsampling bitmaps broke UV tiling,
       // device v1.15 -- never again). MV default 816x624
       // is under the budget and unaffected.
+      // Ultra-low budget 640x360 (v1.25): canvas/render
+      // targets shrink to ~44% of the low-res backing
+      // store. Text/CG get visibly softer; that is the
+      // trade the mode exists for. Logical size and
+      // Bitmap dimensions stay untouched either way.
+      var __rmCanvasBudgetW = __rmUltraLowRes ? 640 : 960;
+      var __rmCanvasBudgetH = __rmUltraLowRes ? 360 : 540;
       function __rmCanvasCapScale(w, h) {
         if (!w || !h || w <= 0 || h <= 0) return 1;
-        return Math.min(1, 960 / w,
-                        Math.sqrt((960 * 540) / (w * h)));
+        return Math.min(1, __rmCanvasBudgetW / w,
+                        Math.sqrt((__rmCanvasBudgetW *
+                                   __rmCanvasBudgetH) / (w * h)));
       }
       window.__rmCanvasCapScale = __rmCanvasCapScale;
       var __rmCanvasCapLogged = '';
@@ -1543,9 +1636,10 @@ final class GameViewController: UIViewController,
         var key = w + 'x' + h + ' via ' + via;
         if (key === __rmCanvasCapLogged) return;
         __rmCanvasCapLogged = key;
-        __rmDiagLog('low-res canvas cap: ' + w + 'x' + h +
+        __rmDiagLog('canvas cap: ' + w + 'x' + h +
           ' scale ' + from + ' -> ' + to.toFixed(3) +
-          ' (960x540 budget, via ' + via + ')');
+          ' (' + __rmCanvasBudgetW + 'x' + __rmCanvasBudgetH +
+          ' budget, via ' + via + ')');
       }
       function __rmInstallCanvasCap() {
         if (!__rmLowRes) return;
@@ -1572,7 +1666,8 @@ final class GameViewController: UIViewController,
             wrappedScale.__rmWrapped = true;
             g._updateRealScale = wrappedScale;
             __rmDiagLog('low-res canvas cap: hooked ' +
-              'Graphics._updateRealScale (960x540 budget)');
+              'Graphics._updateRealScale (' + __rmCanvasBudgetW +
+              'x' + __rmCanvasBudgetH + ' budget)');
           }
         } catch (e) {}
         try {
@@ -1599,7 +1694,8 @@ final class GameViewController: UIViewController,
             wrappedResize.__rmWrapped = true;
             renderer.resize = wrappedResize;
             __rmDiagLog('low-res canvas cap: hooked ' +
-              'renderer.resize (960x540 budget)');
+              'renderer.resize (' + __rmCanvasBudgetW + 'x' +
+              __rmCanvasBudgetH + ' budget)');
           }
         } catch (e) {}
       }
@@ -1696,7 +1792,14 @@ final class GameViewController: UIViewController,
             // Pixi v4/v5: GC_MAX_IDLE is seconds a texture may sit
             // unused before GC (default 3600). 60s keeps sequence
             // frames from piling up across scene changes.
-            var gcIdle = __rmImageFileCount >= 10000 ? 10 : 60;
+            // Ultra-low: 5s idle (image-heavy) / 30s
+            // (normal). Shorter than that starts evicting
+            // textures a looping sequence reuses every
+            // few seconds, trading memory for re-decode
+            // stutter.
+            var gcIdle = __rmUltraLowRes
+              ? (__rmImageFileCount >= 10000 ? 5 : 30)
+              : (__rmImageFileCount >= 10000 ? 10 : 60);
             if (typeof PIXI.settings.GC_MAX_IDLE === 'number' &&
                 PIXI.settings.GC_MAX_IDLE > gcIdle) {
               PIXI.settings.GC_MAX_IDLE = gcIdle;
@@ -1714,13 +1817,17 @@ final class GameViewController: UIViewController,
           var gc = renderer && (renderer.textureGC ||
                                 renderer.textureGarbageCollector);
           if (gc) {
-            var gcIdle2 = __rmImageFileCount >= 10000 ? 10 : 60;
+            var gcIdle2 = __rmUltraLowRes
+              ? (__rmImageFileCount >= 10000 ? 5 : 30)
+              : (__rmImageFileCount >= 10000 ? 10 : 60);
             if (typeof gc.maxIdle === 'number' &&
                 gc.maxIdle > gcIdle2) {
               gc.maxIdle = gcIdle2;
               notes.push('renderer textureGC.maxIdle=' + gcIdle2);
             }
-            var gcCheck = __rmImageFileCount >= 10000 ? 60 : 600;
+            var gcCheck = __rmUltraLowRes
+              ? (__rmImageFileCount >= 10000 ? 30 : 300)
+              : (__rmImageFileCount >= 10000 ? 60 : 600);
             if (typeof gc.checkCountMax === 'number' &&
                 gc.checkCountMax > gcCheck) {
               gc.checkCountMax = gcCheck;
@@ -1860,7 +1967,12 @@ final class GameViewController: UIViewController,
               // textures are the most-recently-used and go
               // last. No bitmap resizing (v1.15 regression).
               var normalLimit = __rmImageCachePixelLimit();
-              var tempLimit = Math.min(normalLimit, 750000);
+              // Ultra-low pre-clean goes to 500k: it only
+              // lasts for the map load, so the thrash risk
+              // of a sub-frame cap does not apply -- the
+              // incoming scene re-warms the cache after.
+              var tempLimit = Math.min(normalLimit,
+                __rmUltraLowRes ? 500000 : 750000);
               __rmDiagLog('memory: loadMapData ' + mapId +
                 ' pre-clean tempLimit=' + tempLimit +
                 ' normalLimit=' + normalLimit);
@@ -2018,7 +2130,8 @@ final class GameViewController: UIViewController,
               var inBootWindow =
                 Date.now() - __rmReserveWindowStart < 60000;
               if (__rmImageFileCount >= 10000 && inBootWindow &&
-                  __rmReserveCount > 60) {
+                  __rmReserveCount >
+                    (__rmUltraLowRes ? 30 : 60)) {
                 __rmReserveSkipped++;
                 if (__rmReserveSkipped === 1 ||
                     __rmReserveSkipped % 100 === 0) {
@@ -2466,55 +2579,169 @@ final class GameViewController: UIViewController,
         }
         return __rmKeyInject(type, key, code, keyCode, name);
       };
-      // FPS overlay: pure-JS corner label, rAF-counted, updated every
-      // 500ms. pointer-events none so it never eats game touches.
+      // ---- FPS + memory stats and diagnostics overlay ----
+      // v1.25: rendered NATIVELY (UILabel/UITextView above
+      // the WKWebView). The old JS divs kept ending up
+      // covered by the game canvas after a restart/reload
+      // (z-index games with plugin canvases), forcing a
+      // manual re-toggle every time. JS now only counts
+      // FPS, estimates cache memory and ships data over
+      // the rmOverlay bridge; the div renderer below is a
+      // fallback for contexts without the native bridge.
+      function __rmHasNativeOverlay() {
+        try {
+          return !!(window.webkit &&
+                    window.webkit.messageHandlers &&
+                    window.webkit.messageHandlers.rmOverlay);
+        } catch (e) { return false; }
+      }
+      function __rmPostOverlay(payload) {
+        try {
+          if (__rmHasNativeOverlay()) {
+            window.webkit.messageHandlers.rmOverlay
+              .postMessage(payload);
+            return true;
+          }
+        } catch (e) {}
+        return false;
+      }
+      // Honest memory estimate: WKWebView's WebContent is
+      // a separate process and performance.memory is
+      // unavailable here (device log), so JS cannot know
+      // its own total. What it CAN sum is decoded bitmap
+      // / texture / canvas backing pixels (x4 bytes).
+      // Bitmaps and their GPU textures may double-count;
+      // the native label marks this as an estimate.
+      window.__rmMemoryEstimate = function() {
+        var seen = (typeof Set === 'function') ? new Set() : null;
+        var pixels = 0, items = 0;
+        function addBitmap(b) {
+          try {
+            if (!b || typeof b !== 'object') return;
+            if (seen) {
+              if (seen.has(b)) return;
+              seen.add(b);
+            }
+            var w = b.width, h = b.height;
+            if (typeof w === 'number' && typeof h === 'number' &&
+                w > 0 && h > 0 && w < 20000 && h < 20000) {
+              pixels += w * h;
+              items++;
+            }
+          } catch (e) {}
+        }
+        try {
+          __rmCollectImageCaches().forEach(function(pair) {
+            var cache = pair[1];
+            var dict = cache._items || cache;
+            if (!dict || typeof dict !== 'object') return;
+            var keys = Object.keys(dict);
+            // Bound the walk: this runs once a second.
+            for (var i = 0; i < keys.length && i < 2000; i++) {
+              var v = dict[keys[i]];
+              addBitmap(v && v.bitmap ? v.bitmap : v);
+            }
+          });
+        } catch (e) {}
+        try {
+          var utils = window.PIXI && PIXI.utils;
+          [utils && utils.TextureCache,
+           utils && utils.BaseTextureCache].forEach(
+            function(dict) {
+              if (!dict || typeof dict !== 'object') return;
+              var keys = Object.keys(dict);
+              for (var i = 0; i < keys.length && i < 2000; i++) {
+                var t = dict[keys[i]];
+                addBitmap(t && t.baseTexture ? t.baseTexture : t);
+              }
+            });
+        } catch (e) {}
+        var canvasPixels = 0;
+        try {
+          var canvases = document.querySelectorAll('canvas');
+          for (var i = 0; i < canvases.length; i++) {
+            canvasPixels += (canvases[i].width || 0) *
+                            (canvases[i].height || 0);
+          }
+        } catch (e) {}
+        var mb = function(px) {
+          return Math.round(px * 4 / 1048576 * 10) / 10;
+        };
+        return { cacheMB: mb(pixels), canvasMB: mb(canvasPixels),
+                 items: items };
+      };
+      window.__rmMemorySnapshot = function() {
+        try {
+          var m = window.__rmMemoryEstimate();
+          return 'cache~' + m.cacheMB + 'MB canvas~' +
+                 m.canvasMB + 'MB items=' + m.items +
+                 ' mode=' + __rmResolutionMode;
+        } catch (e) { return 'memory estimate unavailable'; }
+      };
+      // FPS counting: rAF-counted, stats shipped ~1x/sec.
       var fpsDiv = null, fpsRaf = 0, fpsFrames = 0, fpsLast = 0;
+      var fpsValue = null, fpsOn = false, fpsLastPost = 0;
+      function __rmFpsLoop(now) {
+        if (!fpsOn) return;
+        fpsFrames++;
+        if (now - fpsLast >= 500) {
+          fpsValue = Math.round(
+            fpsFrames * 1000 / (now - fpsLast));
+          fpsFrames = 0;
+          fpsLast = now;
+          if (fpsDiv) fpsDiv.textContent = fpsValue + ' FPS';
+        }
+        if (__rmHasNativeOverlay() &&
+            now - fpsLastPost >= 1000) {
+          fpsLastPost = now;
+          var m = { cacheMB: null, canvasMB: null };
+          try { m = window.__rmMemoryEstimate(); } catch (e) {}
+          __rmPostOverlay({ type: 'stats', fps: fpsValue,
+                            cacheMB: m.cacheMB,
+                            canvasMB: m.canvasMB });
+        }
+        fpsRaf = requestAnimationFrame(__rmFpsLoop);
+      }
       window.__rmSetFps = function(on) {
         if (on) {
-          if (fpsDiv && fpsDiv.parentNode) {
+          if (fpsOn) {
             __rmDiagLog('fps overlay on (already shown)');
             return 'fps on (already)';
           }
-          fpsDiv = document.createElement('div');
-          fpsDiv.textContent = '-- FPS';
-          // Top-center: in landscape the Dynamic Island sits on the
-          // left edge and the menu button top-right; a corner label
-          // got covered on device (2026-12-30), top-center cannot be.
-          fpsDiv.style.cssText = 'position:fixed;' +
-            'left:50%;transform:translateX(-50%);' +
-            'top:calc(env(safe-area-inset-top, 0px) + 6px);' +
-            'z-index:2147483647;pointer-events:none;' +
-            'min-width:56px;min-height:18px;text-align:center;' +
-            'font:12px monospace;color:#7cfc00;' +
-            'background:rgba(0,0,0,0.65);padding:2px 6px;border-radius:4px;';
-          // documentElement, not body: some games replace/reflow
-          // body children and the overlay vanished with them.
-          document.documentElement.appendChild(fpsDiv);
-          __rmDiagLog('fps overlay on');
+          fpsOn = true;
           fpsFrames = 0;
+          fpsValue = null;
           fpsLast = performance.now();
-          var loop = function(now) {
-            fpsFrames++;
-            if (now - fpsLast >= 500) {
-              var fps = Math.round(fpsFrames * 1000 / (now - fpsLast));
-              if (fpsDiv) fpsDiv.textContent = fps + ' FPS';
-              fpsFrames = 0;
-              fpsLast = now;
-            }
-            fpsRaf = requestAnimationFrame(loop);
-          };
-          fpsRaf = requestAnimationFrame(loop);
-          return 'fps on';
-        } else {
-          if (fpsRaf) cancelAnimationFrame(fpsRaf);
-          fpsRaf = 0;
-          if (fpsDiv && fpsDiv.parentNode) {
-            fpsDiv.parentNode.removeChild(fpsDiv);
+          fpsLastPost = 0;
+          if (!__rmHasNativeOverlay()) {
+            // Fallback div (no native bridge): top-left,
+            // re-attached by the keeper interval below if
+            // the game replaces body children.
+            fpsDiv = document.createElement('div');
+            fpsDiv.textContent = '-- FPS';
+            fpsDiv.style.cssText = 'position:fixed;' +
+              'left:calc(env(safe-area-inset-left, 0px) + 8px);' +
+              'top:calc(env(safe-area-inset-top, 0px) + 6px);' +
+              'z-index:2147483647 !important;pointer-events:none;' +
+              'min-width:56px;min-height:18px;text-align:center;' +
+              'font:12px monospace;color:#7cfc00;' +
+              'background:rgba(0,0,0,0.65);padding:2px 6px;' +
+              'border-radius:4px;';
+            document.documentElement.appendChild(fpsDiv);
           }
-          fpsDiv = null;
-          __rmDiagLog('fps overlay off');
-          return 'fps off';
+          fpsRaf = requestAnimationFrame(__rmFpsLoop);
+          __rmDiagLog('fps overlay on');
+          return 'fps on';
         }
+        fpsOn = false;
+        if (fpsRaf) cancelAnimationFrame(fpsRaf);
+        fpsRaf = 0;
+        if (fpsDiv && fpsDiv.parentNode) {
+          fpsDiv.parentNode.removeChild(fpsDiv);
+        }
+        fpsDiv = null;
+        __rmDiagLog('fps overlay off');
+        return 'fps off';
       };
       if (__rmFpsDefault) {
         if (document.body) { window.__rmSetFps(true); }
@@ -2524,20 +2751,42 @@ final class GameViewController: UIViewController,
           });
         }
       }
-      // Full diagnostics overlay: last 15 log entries (errors red,
-      // warnings yellow, info white), safe-area corner, touch-through.
-      // Log capture itself lives in the vorbis/diagnostics script
-      // (window.__rmDiagLog ring buffer, 200 entries); this is only
-      // the renderer, so turning it off costs nothing.
-      var diagDiv = null, diagOn = false;
+      // Diagnostics overlay: last 15 entries. Native
+      // UITextView when the bridge exists (throttled
+      // posts, errors flush immediately); div fallback
+      // otherwise. Log capture lives in the diagnostics
+      // script (window.__rmDiagLog ring buffer, 400).
+      var diagDiv = null, diagOn = false, diagLastPost = 0;
+      var diagPostTimer = null;
       function diagEscape(t) {
         return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
       }
       window.__rmDiagIsOn = function() { return diagOn; };
+      function __rmPostDiagLines() {
+        diagLastPost = Date.now();
+        var log = window.__rmDiagLog || [];
+        var lines = log.slice(-15).map(function(e) {
+          var text = '[' + e.t.toFixed(1) + 's] ' + e.msg;
+          if (text.length > 160) text = text.slice(0, 160) + '…';
+          return { level: e.level, text: text };
+        });
+        __rmPostOverlay({ type: 'diag', on: true, lines: lines });
+      }
       window.__rmRenderDiag = function() {
-        // Default off: zero DOM work per log line (the log
-        // core also checks __rmDiagIsOn before calling).
-        if (!diagOn || !diagDiv) return;
+        if (!diagOn) return;
+        if (__rmHasNativeOverlay()) {
+          var wait = 250 - (Date.now() - diagLastPost);
+          if (wait <= 0) {
+            __rmPostDiagLines();
+          } else if (!diagPostTimer) {
+            diagPostTimer = setTimeout(function() {
+              diagPostTimer = null;
+              if (diagOn) __rmPostDiagLines();
+            }, wait);
+          }
+          return;
+        }
+        if (!diagDiv) return;
         var log = window.__rmDiagLog || [];
         var lines = log.slice(-15).map(function(e) {
           var color = e.level === 'error' ? '#ff6b6b'
@@ -2553,13 +2802,19 @@ final class GameViewController: UIViewController,
       window.__rmSetDiag = function(on) {
         diagOn = !!on;
         if (diagOn) {
+          if (__rmHasNativeOverlay()) {
+            __rmDiagLog('diagnostics overlay on');
+            __rmPostDiagLines();
+            return 'diag on';
+          }
           if (!diagDiv || !diagDiv.parentNode) {
             diagDiv = document.createElement('div');
             diagDiv.style.cssText = 'position:fixed;' +
               'left:calc(env(safe-area-inset-left, 0px) + 8px);' +
               'top:50%;transform:translateY(-50%);' +
               'min-width:180px;min-height:24px;' +
-              'max-width:62vw;z-index:2147483646;pointer-events:none;' +
+              'max-width:62vw;z-index:2147483646 !important;' +
+              'pointer-events:none;' +
               'font:10px/1.45 monospace;background:rgba(0,0,0,0.65);' +
               'padding:4px 7px;border-radius:5px;word-break:break-all;';
             document.documentElement.appendChild(diagDiv);
@@ -2568,12 +2823,15 @@ final class GameViewController: UIViewController,
           __rmDiagLog('diagnostics overlay on');
           window.__rmRenderDiag();
           return 'diag on';
-        } else if (diagDiv) {
+        }
+        __rmPostOverlay({ type: 'diag', on: false, lines: [] });
+        if (diagDiv) {
           diagDiv.style.display = 'none';
           __rmDiagLog('diagnostics overlay off');
           return 'diag off';
         }
-        return 'diag off (no div)';
+        __rmDiagLog('diagnostics overlay off');
+        return 'diag off';
       };
       if (__rmDiagDefault) {
         if (document.body) { window.__rmSetDiag(true); }
@@ -2583,6 +2841,20 @@ final class GameViewController: UIViewController,
           });
         }
       }
+      // Fallback-div keeper: if a game/plugin wipes or
+      // covers documentElement children, re-attach the
+      // fallback divs on top. Native overlays need none
+      // of this; this only runs when divs exist.
+      setInterval(function() {
+        try {
+          [fpsDiv, diagDiv].forEach(function(div) {
+            if (div && div.style.display !== 'none' &&
+                div.parentNode !== document.documentElement) {
+              document.documentElement.appendChild(div);
+            }
+          });
+        } catch (e) {}
+      }, 1000);
       window.__rmBootstrapOK = true;
       if (window.__rmDiag) window.__rmDiag('bootstrap ok');
     } catch (e) {
@@ -2611,6 +2883,9 @@ final class GameViewController: UIViewController,
         webView.isHidden = false
         menuButton.isHidden = false
         virtualKeysView.isHidden = !virtualKeysEnabled
+        isGameRunning = true
+        updateNativeOverlayVisibility()
+        applyKeepAwake()
         refreshUserScripts()
         // Restored games may never have persisted the img count
         // (key added after the folder was picked): bootstrap
@@ -2751,6 +3026,9 @@ final class GameViewController: UIViewController,
         virtualKeysView.isHidden = true
         importView.isHidden = false
         statusLabel.text = message
+        isGameRunning = false
+        updateNativeOverlayVisibility()
+        applyKeepAwake()
     }
 
     @objc private func pickFolder() {
@@ -2884,6 +3162,146 @@ final class GameViewController: UIViewController,
         }
     }
 
+
+    // MARK: - Native overlays (FPS/memory + diagnostics)
+
+    /// Native overlays above the WKWebView (v1.25). The JS
+    /// div versions kept getting covered by the game
+    /// canvas after restarts; these cannot be covered by
+    /// page content, and visibility follows the persisted
+    /// toggles only, so reloads restore them as-is.
+    private func buildNativeOverlays() {
+        statsLabel = UILabel()
+        statsLabel.font = .monospacedSystemFont(ofSize: 12,
+                                                weight: .semibold)
+        statsLabel.textColor = UIColor(red: 0.49, green: 0.99,
+                                       blue: 0, alpha: 1)
+        statsLabel.backgroundColor = UIColor(white: 0, alpha: 0.65)
+        statsLabel.layer.cornerRadius = 4
+        statsLabel.layer.masksToBounds = true
+        statsLabel.textAlignment = .center
+        statsLabel.text = "-- FPS"
+        // Tap the stats label to toggle the diagnostics
+        // overlay without opening the menu.
+        statsLabel.isUserInteractionEnabled = true
+        statsLabel.addGestureRecognizer(
+            UITapGestureRecognizer(
+                target: self,
+                action: #selector(toggleDiagFromStats)))
+        view.addSubview(statsLabel)
+
+        diagTextView = UITextView()
+        diagTextView.isEditable = false
+        diagTextView.isSelectable = false
+        diagTextView.isScrollEnabled = false
+        // Touch-through: never eat game touches.
+        diagTextView.isUserInteractionEnabled = false
+        diagTextView.backgroundColor = UIColor(white: 0,
+                                               alpha: 0.65)
+        diagTextView.layer.cornerRadius = 5
+        diagTextView.textContainerInset =
+            UIEdgeInsets(top: 4, left: 7, bottom: 4, right: 7)
+        diagTextView.text = "诊断日志已开启，等待事件…"
+        diagTextView.font = .monospacedSystemFont(ofSize: 10,
+                                                  weight: .regular)
+        diagTextView.textColor = .white
+        view.addSubview(diagTextView)
+
+        // 1s refresh: footprint + stale-FPS detection.
+        // JS stats arrive on the same cadence.
+        statsTimer = Timer.scheduledTimer(
+            withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.refreshStatsLabel()
+        }
+        updateNativeOverlayVisibility()
+        refreshStatsLabel()
+    }
+
+    @objc private func toggleDiagFromStats() {
+        diagEnabled.toggle()
+        updateNativeOverlayVisibility()
+        setOverlay(function: "__rmSetDiag", on: diagEnabled)
+    }
+
+    private func updateNativeOverlayVisibility() {
+        guard statsLabel != nil, diagTextView != nil else { return }
+        statsLabel.isHidden = !(isGameRunning && fpsEnabled)
+        diagTextView.isHidden = !(isGameRunning && diagEnabled)
+        // Always on top of web view + virtual keys; the
+        // menu button stays above everything.
+        view.bringSubviewToFront(diagTextView)
+        view.bringSubviewToFront(statsLabel)
+        if menuButton != nil { view.bringSubviewToFront(menuButton) }
+        view.setNeedsLayout()
+    }
+
+    private func layoutNativeOverlays() {
+        guard statsLabel != nil, diagTextView != nil else { return }
+        let safe = view.safeAreaInsets
+        // Top-left, clear of the notch/Dynamic Island via
+        // the safe area (landscape: island on one side).
+        let statsWidth: CGFloat = 230
+        statsLabel.frame = CGRect(
+            x: safe.left + 8, y: safe.top + 6,
+            width: statsWidth, height: 20)
+        let diagWidth = min(view.bounds.width * 0.62, 560)
+        let diagHeight: CGFloat = 190
+        diagTextView.frame = CGRect(
+            x: safe.left + 8,
+            y: max(safe.top + 32,
+                   (view.bounds.height - diagHeight) / 2),
+            width: diagWidth, height: diagHeight)
+    }
+
+    /// Shell-process physical footprint in MB. The
+    /// WebContent process is separate and not measurable
+    /// from here; the label says 壳 for this number and
+    /// marks the JS cache figure as an estimate.
+    private func shellFootprintMB() -> Double? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size /
+            MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(
+                to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_,
+                          task_flavor_t(TASK_VM_INFO),
+                          intPtr, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return Double(info.phys_footprint) / 1_048_576
+    }
+
+    private func memorySummaryText() -> String {
+        var parts: [String] = []
+        if let shell = shellFootprintMB() {
+            parts.append("壳\(Int(shell.rounded()))MB")
+        }
+        if let cache = lastJSCacheMB {
+            parts.append("缓存~\(Int(cache.rounded()))MB")
+        }
+        return parts.joined(separator: "·")
+    }
+
+    private func refreshStatsLabel() {
+        guard statsLabel != nil, !statsLabel.isHidden else { return }
+        let fresh = lastJSFpsAt.map {
+            Date().timeIntervalSince($0) < 3
+        } ?? false
+        let fpsText = (fresh && lastJSFps != nil)
+            ? "\(lastJSFps!) FPS" : "-- FPS"
+        let mem = memorySummaryText()
+        statsLabel.text = mem.isEmpty ? fpsText
+                                      : fpsText + " " + mem
+    }
+
+    private func applyKeepAwake() {
+        UIApplication.shared.isIdleTimerDisabled =
+            keepAwakeEnabled && isGameRunning
+    }
+
     // MARK: - Floating menu
 
     private func buildMenuButton() {
@@ -2902,6 +3320,7 @@ final class GameViewController: UIViewController,
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        layoutNativeOverlays()
         if menuButton.frame.origin == .zero {
             let safe = view.safeAreaInsets
             menuButton.center = CGPoint(
@@ -2918,33 +3337,95 @@ final class GameViewController: UIViewController,
     }
 
     @objc private func showMenu() {
-        let alert = UIAlertController(title: "RM 播放器", message: nil,
-                                      preferredStyle: .actionSheet)
+        let version = Bundle.main.infoDictionary?[
+            "CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?[
+            "CFBundleVersion"] as? String ?? "?"
+        let imageCount = lastCandidate?.subdirCounts["img"]
+            ?? UserDefaults.standard.integer(
+                forKey: "lastImageFileCount")
+        let summary = "画质：\(resolutionModeName) · " +
+            "帧率内存：\(fpsEnabled ? "开" : "关") · " +
+            "诊断：\(diagEnabled ? "开" : "关") · " +
+            "虚拟按键：\(virtualKeysEnabled ? "开" : "关") · " +
+            "防息屏：\(keepAwakeEnabled ? "开" : "关")" +
+            (imageCount >= 10000
+             ? "\n图片很多（\(imageCount) 张），爆内存时建议超低清"
+             : "")
+        let alert = UIAlertController(
+            title: "RM 播放器 v\(version) (\(build))",
+            message: summary, preferredStyle: .actionSheet)
+        // Resolution tiers with a checkmark on the current
+        // one; picking another asks before reloading.
+        let tierNames = ["原画", "低清 960×540",
+                         "超低清 640×360"]
+        for mode in 0...2 {
+            var title = (mode == resolutionMode ? "✓ " : "　") +
+                "画质：" + tierNames[mode]
+            if mode == 2 && imageCount >= 10000 &&
+                resolutionMode < 2 {
+                title += "（图片很多，建议）"
+            }
+            alert.addAction(UIAlertAction(
+                title: title, style: .default) { [weak self] _ in
+                self?.confirmResolutionMode(mode)
+            })
+        }
         alert.addAction(UIAlertAction(
-            title: virtualKeysEnabled ? "关闭虚拟按键" : "开启虚拟按键",
-            style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.virtualKeysEnabled.toggle()
-            self.virtualKeysView.isHidden = !self.virtualKeysEnabled
-        })
-        alert.addAction(UIAlertAction(
-            title: fpsEnabled ? "关闭帧率显示" : "开启帧率显示",
+            title: (fpsEnabled ? "✓ " : "　") +
+                "帧率+内存显示（左上）",
             style: .default) { [weak self] _ in
             guard let self = self else { return }
             self.fpsEnabled.toggle()
-            self.setOverlay(function: "__rmSetFps", on: self.fpsEnabled)
+            self.updateNativeOverlayVisibility()
+            self.refreshStatsLabel()
+            self.setOverlay(function: "__rmSetFps",
+                            on: self.fpsEnabled)
         })
         alert.addAction(UIAlertAction(
-            title: diagEnabled ? "关闭诊断日志" : "开启诊断日志",
+            title: (diagEnabled ? "✓ " : "　") + "诊断日志浮层",
             style: .default) { [weak self] _ in
             guard let self = self else { return }
             self.diagEnabled.toggle()
-            self.setOverlay(function: "__rmSetDiag", on: self.diagEnabled)
+            self.updateNativeOverlayVisibility()
+            self.setOverlay(function: "__rmSetDiag",
+                            on: self.diagEnabled)
         })
-        alert.addAction(UIAlertAction(title: "复制诊断日志", style: .default) { [weak self] _ in
-            self?.copyDiagnosticsLog()
+        alert.addAction(UIAlertAction(
+            title: "复制精简日志（推荐）",
+            style: .default) { [weak self] _ in
+            self?.copyDiagnosticsLog(compact: true)
         })
-        alert.addAction(UIAlertAction(title: "作弊菜单", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(
+            title: "复制完整日志",
+            style: .default) { [weak self] _ in
+            self?.copyDiagnosticsLog(compact: false)
+        })
+        alert.addAction(UIAlertAction(
+            title: "立即释放内存",
+            style: .default) { [weak self] _ in
+            self?.releaseMemoryManually()
+        })
+        alert.addAction(UIAlertAction(
+            title: (virtualKeysEnabled ? "✓ " : "　") + "虚拟按键",
+            style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.virtualKeysEnabled.toggle()
+            self.virtualKeysView.isHidden =
+                !self.virtualKeysEnabled
+            self.updateNativeOverlayVisibility()
+        })
+        alert.addAction(UIAlertAction(
+            title: (keepAwakeEnabled ? "✓ " : "　") +
+                "游戏时防息屏",
+            style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.keepAwakeEnabled.toggle()
+            self.applyKeepAwake()
+        })
+        alert.addAction(UIAlertAction(
+            title: "作弊菜单",
+            style: .default) { [weak self] _ in
             self?.webView.evaluateJavaScript(
                 "window.__rmOpenCheatMenu && window.__rmOpenCheatMenu();",
                 completionHandler: nil)
@@ -2956,47 +3437,77 @@ final class GameViewController: UIViewController,
             style: .default) { [weak self] _ in
             self?.confirmToggleDisableCheatMenu()
         })
-        alert.addAction(UIAlertAction(title: "恢复声音", style: .default) { [weak self] _ in
-            // Manual fallback when automatic foreground recovery
-            // misses: full native session + JS resume/replay flow.
+        alert.addAction(UIAlertAction(
+            title: "恢复声音",
+            style: .default) { [weak self] _ in
+            // Manual fallback when automatic foreground
+            // recovery misses: full native session + JS
+            // resume/replay flow.
             self?.scheduleAudioRecovery(reason: "manual-menu")
         })
-        alert.addAction(UIAlertAction(title: "重载游戏…", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(
+            title: "重载游戏…",
+            style: .default) { [weak self] _ in
             self?.confirmReloadGame()
         })
-        let imageCount = lastCandidate?.subdirCounts["img"]
-            ?? UserDefaults.standard.integer(forKey: "lastImageFileCount")
         alert.addAction(UIAlertAction(
-            title: lowResEnabled ? "关闭低清模式"
-                : (imageCount >= 10000
-                   ? "开启低清模式（图片很多，建议开启）"
-                   : "开启低清模式"),
+            title: "诊断信息",
             style: .default) { [weak self] _ in
-            self?.confirmToggleLowRes()
-        })
-        alert.addAction(UIAlertAction(title: "诊断信息", style: .default) { [weak self] _ in
             guard let self = self,
                   let candidate = self.lastCandidate,
                   let picked = self.lastPickedFolder else {
-                let saved = UserDefaults.standard.string(forKey: "lastDiagnosticsText")
-                self?.simpleAlert(title: "诊断信息",
-                                  message: saved ?? "还没有导入过游戏。")
+                let saved = UserDefaults.standard.string(
+                    forKey: "lastDiagnosticsText")
+                self?.simpleAlert(
+                    title: "诊断信息",
+                    message: saved ?? "还没有导入过游戏。")
                 return
             }
-            self.showDiagnostics(candidate: candidate, picked: picked, canStart: false)
+            self.showDiagnostics(candidate: candidate,
+                                 picked: picked,
+                                 canStart: false)
         })
-        alert.addAction(UIAlertAction(title: "更换游戏文件夹", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(
+            title: "更换游戏文件夹",
+            style: .default) { [weak self] _ in
             self?.pickFolder()
         })
-        alert.addAction(UIAlertAction(title: "清除存档数据…", style: .destructive) { [weak self] _ in
+        alert.addAction(UIAlertAction(
+            title: "清除存档数据…",
+            style: .destructive) { [weak self] _ in
             self?.confirmClearSaves()
         })
-        alert.addAction(UIAlertAction(title: "继续游戏", style: .cancel))
+        alert.addAction(UIAlertAction(title: "继续游戏",
+                                      style: .cancel))
         if let popover = alert.popoverPresentationController {
             popover.sourceView = menuButton
             popover.sourceRect = menuButton.bounds
         }
         present(alert, animated: true)
+    }
+
+    /// Manual pressure relief: same gentle cleanup as the
+    /// memory-warning path (truncate to cap + texture GC
+    /// + static audio buffers), on demand before a heavy
+    /// scene. In-use textures are untouched.
+    private func releaseMemoryManually() {
+        let js = "(window.__rmClearImageCaches ? " +
+            "window.__rmClearImageCaches('manual') : 'missing');" +
+            "(window.__rmClearAudioCaches ? " +
+            "window.__rmClearAudioCaches('manual') : '');"
+        webView.evaluateJavaScript(js) { [weak self] result, error in
+            guard let self = self else { return }
+            self.recordNativeDiagnostic(
+                "manual memory release result=" +
+                "\(String(describing: result)) error=" +
+                "\(String(describing: error))")
+            self.refreshStatsLabel()
+            self.simpleAlert(
+                title: "已释放内存",
+                message: "图片缓存已截断到上限、纹理 GC 已跑、" +
+                    "静态音频缓冲已清。当前\(self.memorySummaryText())" +
+                    "（缓存为估算）。")
+        }
     }
 
     /// FPS/diagnostics overlay toggle with receipt. Device report
@@ -3021,7 +3532,8 @@ final class GameViewController: UIViewController,
                 "result=\(String(describing: result))")
             if String(describing: result).contains("missing") {
                 let bootstrap = Self.bootstrapJS(
-                    fps: self.fpsEnabled, lowRes: self.lowResEnabled,
+                    fps: self.fpsEnabled,
+                    resolutionMode: self.resolutionMode,
                     diag: self.diagEnabled,
                     physicalMemoryMB: Int(
                         ProcessInfo.processInfo.physicalMemory
@@ -3042,37 +3554,56 @@ final class GameViewController: UIViewController,
         }
     }
 
-    /// Low-res clamps devicePixelRatio at document start, so toggling
-    /// only takes effect after a reload. Warn about unsaved progress,
-    /// then reload immediately (chosen over a passive hint so the
-    /// setting never looks broken).
-    private func confirmToggleLowRes() {
-        let turningOn = !lowResEnabled
+    /// Resolution tiers clamp devicePixelRatio / canvas
+    /// backing at document start, so switching only takes
+    /// effect after a reload. Warn about unsaved progress,
+    /// then reload immediately (chosen over a passive
+    /// hint so the setting never looks broken).
+    private func confirmResolutionMode(_ mode: Int) {
+        guard mode != resolutionMode else { return }
+        let names = ["原画", "低清 960×540", "超低清 640×360"]
+        let detail: String
+        switch mode {
+        case 1:
+            detail = "渲染分辨率限制为 1 倍、画布封顶 " +
+                "960×540，动态场景更稳，画面略糊。"
+        case 2:
+            detail = "画布封顶 640×360，图片缓存与纹理" +
+                "回收更激进，爆内存时最稳，但文字和 CG " +
+                "会明显变糊。"
+        default:
+            detail = "恢复原始渲染分辨率，画面最清晰，" +
+                "图片很多的游戏更容易爆内存。"
+        }
         let alert = UIAlertController(
-            title: turningOn ? "开启低清模式？" : "关闭低清模式？",
-            message: "低清模式把渲染分辨率限制为 1 倍，动态场景掉帧时更流畅，画面会略糊。切换需要重新加载游戏，未存档的进度会丢失。",
+            title: "切换到\(names[mode])？",
+            message: detail +
+                "切换需要重新加载游戏，未存档的进度会丢失。",
             preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "重新加载", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: "取消",
+                                      style: .cancel))
+        alert.addAction(UIAlertAction(
+            title: "重新加载", style: .default) { [weak self] _ in
             guard let self = self else { return }
-            // Flush saves first (like reload/cheat toggles), then
-            // load the start URL cache-bypassing instead of a bare
-            // reload(): device report 2026-12-30 low-res toggle
-            // errored and auto-refreshed, losing context. Folder
-            // choice and saves live outside the page and survive.
+            // Flush saves first, then load the start URL
+            // cache-bypassing instead of a bare reload()
+            // (device report 2026-12-30). Folder choice
+            // and saves live outside the page and survive.
             self.recordNativeDiagnostic(
-                "low-res toggle on=\(turningOn), reloading")
+                "resolution mode -> \(mode), reloading")
             self.webView.evaluateJavaScript(
                 "window.__rmDiag && window.__rmDiag(" +
-                "'low-res toggle on=\(turningOn), reloading', 'warn');" +
+                "'resolution mode -> \(mode), reloading', " +
+                "'warn');" +
                 "window.__rmSaveFlush && window.__rmSaveFlush();",
                 completionHandler: nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                [weak self] in
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.3) { [weak self] in
                 guard let self = self else { return }
-                self.lowResEnabled = turningOn
+                self.resolutionMode = mode
                 self.saveStore?.flush()
                 self.refreshUserScripts()
+                self.updateNativeOverlayVisibility()
                 self.webView.load(URLRequest(
                     url: GameSchemeHandler.startURL,
                     cachePolicy: .reloadIgnoringLocalCacheData))
@@ -3164,16 +3695,28 @@ final class GameViewController: UIViewController,
     /// Asks JS for the full log text; the reply arrives via the
     /// rmCopyLog message handler, which prepends shell/game info and
     /// puts it on the native pasteboard.
-    private func copyDiagnosticsLog() {
-        webView.evaluateJavaScript(
-            "window.webkit && window.webkit.messageHandlers.rmCopyLog" +
-            ".postMessage(window.__rmDiagExport ? window.__rmDiagExport() : '');",
-            completionHandler: nil)
+    private func copyDiagnosticsLog(compact: Bool) {
+        let exporter = compact ? "__rmDiagExportCompact"
+                               : "__rmDiagExport"
+        let js = "window.webkit && " +
+            "window.webkit.messageHandlers.rmCopyLog.postMessage({" +
+            "mode: '\(compact ? "compact" : "full")', " +
+            "log: (window.\(exporter) ? window.\(exporter)() : ''), " +
+            "memory: (window.__rmMemorySnapshot ? " +
+            "window.__rmMemorySnapshot() : '')});"
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        applyKeepAwake()
+        updateNativeOverlayVisibility()
         scheduleAudioRecovery(reason: "native-viewWillAppear")
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -3249,7 +3792,7 @@ final class GameViewController: UIViewController,
                         .contains("missing") {
                         let bootstrap = Self.bootstrapJS(
                             fps: self.fpsEnabled,
-                            lowRes: self.lowResEnabled,
+                            resolutionMode: self.resolutionMode,
                             diag: self.diagEnabled,
                             physicalMemoryMB: Int(
                                 ProcessInfo.processInfo.physicalMemory
@@ -3409,8 +3952,21 @@ final class GameViewController: UIViewController,
             saveStore?.handle(message: message.body)
             return
         }
+        if message.name == "rmOverlay" {
+            handleOverlayMessage(message.body)
+            return
+        }
         guard message.name == "rmCopyLog" else { return }
-        let log = message.body as? String ?? ""
+        // v1.25 payload: {mode, log, memory}; a plain
+        // string (older JS) is treated as the full log.
+        var log = message.body as? String ?? ""
+        var copyMode = "full"
+        var jsMemory = ""
+        if let payload = message.body as? [String: Any] {
+            log = payload["log"] as? String ?? ""
+            copyMode = payload["mode"] as? String ?? "full"
+            jsMemory = payload["memory"] as? String ?? ""
+        }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
             as? String ?? "?"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"]
@@ -3427,14 +3983,90 @@ final class GameViewController: UIViewController,
         let nativeSection = nativeDiagnostics.isEmpty ? ""
             : "\n---- 原生侧记录 ----\n" +
               nativeDiagnostics.joined(separator: "\n") + "\n"
-        let header = "RM 播放器 v\(version) (\(build)) 诊断日志\n" +
+        let settings = "当前设置：画质=\(resolutionModeName) " +
+            "帧率内存=\(fpsEnabled ? "开" : "关") " +
+            "诊断=\(diagEnabled ? "开" : "关") " +
+            "虚拟按键=\(virtualKeysEnabled ? "开" : "关") " +
+            "防息屏=\(keepAwakeEnabled ? "开" : "关")\n" +
+            "内存快照：\(memorySummaryText())" +
+            (jsMemory.isEmpty ? "" : " JS: \(jsMemory)") +
+            "（壳=壳进程 footprint，缓存为 JS 估算，" +
+            "WebContent 进程内存不可测）\n"
+        let header = "RM 播放器 v\(version) (\(build)) " +
+                     (copyMode == "compact" ? "精简" : "完整") +
+                     "诊断日志\n" +
                      "上次终止原因：\(terminationText)" +
                      "（\(previousTerminationReason)）\n" +
-                     gameInfo + "\n----\n"
-        UIPasteboard.general.string = header +
+                     settings + gameInfo + "\n----\n"
+        let copied = header +
             (log.isEmpty ? "（日志为空）" : log) + nativeSection
-        simpleAlert(title: "已复制诊断日志",
-                    message: "完整日志已复制到剪贴板，粘贴发给 Muse 即可。")
+        UIPasteboard.general.string = copied
+        simpleAlert(
+            title: "已复制\(copyMode == "compact" ? "精简" : "完整")日志",
+            message: "共 \(copied.count) 字，已复制到剪贴板，" +
+                "粘贴发给 Muse 即可。")
+    }
+
+    /// rmOverlay bridge: JS stats (FPS + cache estimate)
+    /// and diagnostics lines for the native overlays.
+    private func handleOverlayMessage(_ body: Any) {
+        guard let payload = body as? [String: Any],
+              let type = payload["type"] as? String else { return }
+        switch type {
+        case "stats":
+            if let fps = payload["fps"] as? NSNumber {
+                lastJSFps = fps.intValue
+                lastJSFpsAt = Date()
+            }
+            if let cache = payload["cacheMB"] as? NSNumber {
+                lastJSCacheMB = cache.doubleValue
+            }
+            if let canvas = payload["canvasMB"] as? NSNumber {
+                lastJSCanvasMB = canvas.doubleValue
+            }
+            refreshStatsLabel()
+        case "diag":
+            let on = payload["on"] as? Bool ?? false
+            if on, let lines = payload["lines"]
+                as? [[String: Any]] {
+                let text = NSMutableAttributedString()
+                for (index, line) in lines.enumerated() {
+                    let level = line["level"] as? String ?? "info"
+                    let body = line["text"] as? String ?? ""
+                    let color: UIColor
+                    switch level {
+                    case "error":
+                        color = UIColor(red: 1, green: 0.42,
+                                        blue: 0.42, alpha: 1)
+                    case "warn":
+                        color = UIColor(red: 1, green: 0.85,
+                                        blue: 0.35, alpha: 1)
+                    default:
+                        color = .white
+                    }
+                    text.append(NSAttributedString(
+                        string: body + (index < lines.count - 1
+                                        ? "\n" : ""),
+                        attributes: [
+                            .foregroundColor: color,
+                            .font: UIFont.monospacedSystemFont(
+                                ofSize: 10, weight: .regular),
+                        ]))
+                }
+                diagTextView.attributedText =
+                    text.length > 0 ? text
+                    : NSAttributedString(
+                        string: "诊断日志已开启，等待事件…",
+                        attributes: [
+                            .foregroundColor: UIColor.white,
+                            .font: UIFont.monospacedSystemFont(
+                                ofSize: 10, weight: .regular),
+                        ])
+            }
+            updateNativeOverlayVisibility()
+        default:
+            break
+        }
     }
 
     /// Present an alert, or queue it if another alert is
@@ -3677,6 +4309,9 @@ final class GameViewController: UIViewController,
             "count=\(webContentTerminationCount) (suspected memory)")
         saveStore?.flush()
         refreshUserScripts()
+        // Native overlays survive the reload by design;
+        // re-assert visibility/front order anyway.
+        updateNativeOverlayVisibility()
         webView.load(URLRequest(
             url: GameSchemeHandler.startURL,
             cachePolicy: .reloadIgnoringLocalCacheData))
@@ -3692,12 +4327,14 @@ final class GameViewController: UIViewController,
             // a save avoids replaying the peak that jetsam'd.
             var hints: [String] = []
             if self.diagEnabled {
-                hints.append("在 ☰ 菜单关掉诊断日志覆盖层")
+                hints.append("在 ☰ 菜单关掉诊断日志浮层")
             }
-            if !self.lowResEnabled && imageCount >= 10000 {
+            if imageCount >= 10000 && self.resolutionMode < 2 {
+                hints.append("在 ☰ 菜单切到超低清 640×360")
+            } else if self.resolutionMode == 2 {
+                hints.append("保持超低清模式开启")
+            } else if !self.lowResEnabled {
                 hints.append("开启低清模式")
-            } else if self.lowResEnabled {
-                hints.append("保持低清模式开启")
             }
             hints.append("存档后重新进入刚才的场景")
             self.simpleAlert(

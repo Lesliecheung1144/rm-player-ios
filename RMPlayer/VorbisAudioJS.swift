@@ -65,6 +65,46 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
       return '[' + e.t.toFixed(1) + 's][' + e.level + '] ' + e.msg;
     }).join('\n');
   };
+  // Compact export (v1.25, default copy): error/warn
+  // folded by identical text with counts, then the last
+  // 50 entries of any level. Long lines truncated. The
+  // full export above stays available in the menu.
+  window.__rmDiagExportCompact = function() {
+    var log = window.__rmDiagLog || [];
+    var trunc = function(t, n) {
+      t = String(t);
+      return t.length > n ? t.slice(0, n) + '…' : t;
+    };
+    var counts = { error: 0, warn: 0, info: 0 };
+    var folded = [], seen = {};
+    log.forEach(function(e) {
+      counts[e.level] = (counts[e.level] || 0) + 1;
+      if (e.level !== 'error' && e.level !== 'warn') return;
+      var key = e.level + '\n' + e.msg;
+      if (seen[key]) { seen[key].count++; return; }
+      var item = { t: e.t, level: e.level, msg: e.msg, count: 1 };
+      seen[key] = item;
+      folded.push(item);
+    });
+    var out = [];
+    out.push('日志条数 total=' + log.length +
+             ' error=' + (counts.error || 0) +
+             ' warn=' + (counts.warn || 0) +
+             ' info=' + (counts.info || 0));
+    out.push('---- error/warn（重复折叠）----');
+    if (!folded.length) out.push('（无）');
+    folded.slice(-80).forEach(function(e) {
+      out.push('[' + e.t.toFixed(1) + 's][' + e.level + '] ' +
+               trunc(e.msg, 240) +
+               (e.count > 1 ? '  ×' + e.count : ''));
+    });
+    out.push('---- 最后 50 条 ----');
+    log.slice(-50).forEach(function(e) {
+      out.push('[' + e.t.toFixed(1) + 's][' + e.level + '] ' +
+               trunc(e.msg, 240));
+    });
+    return out.join('\n');
+  };
 
   // ---- Global error capture (full diagnostics, not just audio) ----
   // Format EVERY argument: the plugin error page that crashed on
