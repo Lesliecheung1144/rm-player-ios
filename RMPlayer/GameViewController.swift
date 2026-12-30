@@ -205,6 +205,11 @@ final class GameViewController: UIViewController,
                                     previousTermination: String) -> String {
         """
     (function() {
+      // Idempotent: native overlay toggles re-evaluate this script
+      // as a fallback if __rmSetFps/__rmSetDiag are missing in the
+      // live page (2026-12-30: toggles silently did nothing).
+      if (window.__rmBootstrapInstalled) return;
+      window.__rmBootstrapInstalled = true;
       var __rmFpsDefault = \(fps ? "true" : "false");
       var __rmLowRes = \(lowRes ? "true" : "false");
       var __rmDiagDefault = \(diag ? "true" : "false");
@@ -227,7 +232,14 @@ final class GameViewController: UIViewController,
           Object.defineProperty(window, 'devicePixelRatio', {
             get: function() { return 1; }, configurable: true
           });
-        } catch (e) {}
+          if (window.__rmDiag) {
+            window.__rmDiag('low-res: devicePixelRatio clamped to 1');
+          }
+        } catch (e) {
+          if (window.__rmDiag) {
+            window.__rmDiag('low-res DPR clamp FAIL ' + e, 'error');
+          }
+        }
         // If the engine still created a >1x Pixi renderer, drop it to
         // 1x and resize back to the logical size (MV: Graphics._renderer,
         // MZ: Graphics._app.renderer). Guarded; no-op when already 1x.
@@ -1119,12 +1131,44 @@ final class GameViewController: UIViewController,
         if (__rmCompatTries > 600) clearInterval(__rmCompatTimer);
       }, 100);
 
-      window.__rmKey = function(type, key, code, keyCode) {
-        var e = new KeyboardEvent(type, { key: key, code: code,
-                                          bubbles: true, cancelable: true });
-        Object.defineProperty(e, 'keyCode', { get: function() { return keyCode; } });
-        Object.defineProperty(e, 'which', { get: function() { return keyCode; } });
-        document.dispatchEvent(e);
+      // Virtual keys (2026-12-30: buttons showed but taps did
+      // nothing on device). Belt and braces: dispatch a complete
+      // synthetic KeyboardEvent to document AND window (engines
+      // and plugins listen in both places), and write the MV/MZ
+      // Input state directly so a plugin remapping keyMapper or
+      // swallowing synthetic events cannot eat the press. State
+      // stays true from keydown until keyup, so long-pressing a
+      // direction keeps walking. Every injection is logged.
+      window.__rmKey = function(type, key, code, keyCode, name) {
+        var down = (type === 'keydown');
+        try {
+          var e = new KeyboardEvent(type, { key: key, code: code,
+                                            bubbles: true,
+                                            cancelable: true,
+                                            repeat: false });
+          Object.defineProperty(e, 'keyCode',
+            { get: function() { return keyCode; } });
+          Object.defineProperty(e, 'which',
+            { get: function() { return keyCode; } });
+          document.dispatchEvent(e);
+          window.dispatchEvent(e);
+        } catch (err) {
+          __rmDiagLog('virtual key dispatch FAIL ' + err, 'error');
+        }
+        var inputState = 'no-Input';
+        try {
+          if (window.Input && Input._currentState && name) {
+            Input._currentState[name] = down;
+            if (name === 'escape') Input._currentState.menu = down;
+            if (name === 'ok') Input._currentState.z = down;
+            inputState = 'Input.' + name + '=' + down;
+          }
+        } catch (err2) {
+          inputState = 'Input FAIL ' + err2;
+        }
+        __rmDiagLog('virtual key ' + type + ' ' + (name || key) +
+                    ' keyCode=' + keyCode + ' ' + inputState);
+        return 'key ' + type + ' ' + (name || key) + ' ' + inputState;
       };
 
       // FPS overlay: pure-JS corner label, rAF-counted, updated every
@@ -1132,7 +1176,10 @@ final class GameViewController: UIViewController,
       var fpsDiv = null, fpsRaf = 0, fpsFrames = 0, fpsLast = 0;
       window.__rmSetFps = function(on) {
         if (on) {
-          if (fpsDiv) return;
+          if (fpsDiv && fpsDiv.parentNode) {
+            __rmDiagLog('fps overlay on (already shown)');
+            return 'fps on (already)';
+          }
           fpsDiv = document.createElement('div');
           fpsDiv.textContent = '-- FPS';
           // Top-center: in landscape the Dynamic Island sits on the
@@ -1142,9 +1189,13 @@ final class GameViewController: UIViewController,
             'left:50%;transform:translateX(-50%);' +
             'top:calc(env(safe-area-inset-top, 0px) + 6px);' +
             'z-index:2147483647;pointer-events:none;' +
+            'min-width:56px;min-height:18px;text-align:center;' +
             'font:12px monospace;color:#7cfc00;' +
-            'background:rgba(0,0,0,0.45);padding:2px 6px;border-radius:4px;';
-          (document.body || document.documentElement).appendChild(fpsDiv);
+            'background:rgba(0,0,0,0.65);padding:2px 6px;border-radius:4px;';
+          // documentElement, not body: some games replace/reflow
+          // body children and the overlay vanished with them.
+          document.documentElement.appendChild(fpsDiv);
+          __rmDiagLog('fps overlay on');
           fpsFrames = 0;
           fpsLast = performance.now();
           var loop = function(now) {
@@ -1158,6 +1209,7 @@ final class GameViewController: UIViewController,
             fpsRaf = requestAnimationFrame(loop);
           };
           fpsRaf = requestAnimationFrame(loop);
+          return 'fps on';
         } else {
           if (fpsRaf) cancelAnimationFrame(fpsRaf);
           fpsRaf = 0;
@@ -1165,6 +1217,8 @@ final class GameViewController: UIViewController,
             fpsDiv.parentNode.removeChild(fpsDiv);
           }
           fpsDiv = null;
+          __rmDiagLog('fps overlay off');
+          return 'fps off';
         }
       };
       if (__rmFpsDefault) {
@@ -1195,26 +1249,33 @@ final class GameViewController: UIViewController,
           return '<div style="color:' + color + '">' +
                  diagEscape(text) + '</div>';
         });
-        diagDiv.innerHTML = lines.join('');
+        diagDiv.innerHTML = lines.length ? lines.join('')
+          : '<div style="color:#ffffff">诊断日志已开启，等待事件…</div>';
       };
       window.__rmSetDiag = function(on) {
         diagOn = !!on;
         if (diagOn) {
-          if (!diagDiv) {
+          if (!diagDiv || !diagDiv.parentNode) {
             diagDiv = document.createElement('div');
             diagDiv.style.cssText = 'position:fixed;' +
               'left:calc(env(safe-area-inset-left, 0px) + 8px);' +
               'top:50%;transform:translateY(-50%);' +
+              'min-width:180px;min-height:24px;' +
               'max-width:62vw;z-index:2147483646;pointer-events:none;' +
-              'font:10px/1.45 monospace;background:rgba(0,0,0,0.55);' +
+              'font:10px/1.45 monospace;background:rgba(0,0,0,0.65);' +
               'padding:4px 7px;border-radius:5px;word-break:break-all;';
-            (document.body || document.documentElement).appendChild(diagDiv);
+            document.documentElement.appendChild(diagDiv);
           }
           diagDiv.style.display = 'block';
+          __rmDiagLog('diagnostics overlay on');
           window.__rmRenderDiag();
+          return 'diag on';
         } else if (diagDiv) {
           diagDiv.style.display = 'none';
+          __rmDiagLog('diagnostics overlay off');
+          return 'diag off';
         }
+        return 'diag off (no div)';
       };
       if (__rmDiagDefault) {
         if (document.body) { window.__rmSetDiag(true); }
@@ -1503,20 +1564,14 @@ final class GameViewController: UIViewController,
             style: .default) { [weak self] _ in
             guard let self = self else { return }
             self.fpsEnabled.toggle()
-            let on = self.fpsEnabled ? "true" : "false"
-            self.webView.evaluateJavaScript(
-                "window.__rmSetFps && window.__rmSetFps(\(on));",
-                completionHandler: nil)
+            self.setOverlay(function: "__rmSetFps", on: self.fpsEnabled)
         })
         alert.addAction(UIAlertAction(
             title: diagEnabled ? "关闭诊断日志" : "开启诊断日志",
             style: .default) { [weak self] _ in
             guard let self = self else { return }
             self.diagEnabled.toggle()
-            let on = self.diagEnabled ? "true" : "false"
-            self.webView.evaluateJavaScript(
-                "window.__rmSetDiag && window.__rmSetDiag(\(on));",
-                completionHandler: nil)
+            self.setOverlay(function: "__rmSetDiag", on: self.diagEnabled)
         })
         alert.addAction(UIAlertAction(title: "复制诊断日志", style: .default) { [weak self] _ in
             self?.copyDiagnosticsLog()
@@ -1576,6 +1631,49 @@ final class GameViewController: UIViewController,
         present(alert, animated: true)
     }
 
+    /// FPS/diagnostics overlay toggle with receipt. Device report
+    /// 2026-12-30: turning either on showed nothing, and the old
+    /// `window.__rmSetFps && ...` call failed silently if the
+    /// function was missing in the live page. Now: log the JS
+    /// ack/error natively, and if the setter is missing, evaluate
+    /// the (idempotent) bootstrap into the live page and retry.
+    private func setOverlay(function: String, on: Bool) {
+        let js = "(window.\(function) ? window.\(function)(\(on)) " +
+                 ": 'missing \(function)');"
+        webView.evaluateJavaScript(js) { [weak self] result, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.recordNativeDiagnostic(
+                    "overlay \(function) on=\(on) ERROR " +
+                    "\(error.localizedDescription)")
+                return
+            }
+            self.recordNativeDiagnostic(
+                "overlay \(function) on=\(on) " +
+                "result=\(String(describing: result))")
+            if String(describing: result).contains("missing") {
+                let bootstrap = Self.bootstrapJS(
+                    fps: self.fpsEnabled, lowRes: self.lowResEnabled,
+                    diag: self.diagEnabled,
+                    physicalMemoryMB: Int(
+                        ProcessInfo.processInfo.physicalMemory
+                        / 1_048_576),
+                    imageFileCount: self.lastCandidate?
+                        .subdirCounts["img"]
+                        ?? UserDefaults.standard.integer(
+                            forKey: "lastImageFileCount"),
+                    previousTermination: self.previousTerminationReason)
+                self.webView.evaluateJavaScript(bootstrap + "\n" + js) {
+                    [weak self] result2, error2 in
+                    self?.recordNativeDiagnostic(
+                        "overlay \(function) retry on=\(on) " +
+                        "result=\(String(describing: result2)) " +
+                        "error=\(String(describing: error2))")
+                }
+            }
+        }
+    }
+
     /// Low-res clamps devicePixelRatio at document start, so toggling
     /// only takes effect after a reload. Warn about unsaved progress,
     /// then reload immediately (chosen over a passive hint so the
@@ -1589,9 +1687,28 @@ final class GameViewController: UIViewController,
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "重新加载", style: .default) { [weak self] _ in
             guard let self = self else { return }
-            self.lowResEnabled = turningOn
-            self.refreshUserScripts()
-            self.webView.reload()
+            // Flush saves first (like reload/cheat toggles), then
+            // load the start URL cache-bypassing instead of a bare
+            // reload(): device report 2026-12-30 low-res toggle
+            // errored and auto-refreshed, losing context. Folder
+            // choice and saves live outside the page and survive.
+            self.recordNativeDiagnostic(
+                "low-res toggle on=\(turningOn), reloading")
+            self.webView.evaluateJavaScript(
+                "window.__rmDiag && window.__rmDiag(" +
+                "'low-res toggle on=\(turningOn), reloading', 'warn');" +
+                "window.__rmSaveFlush && window.__rmSaveFlush();",
+                completionHandler: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                [weak self] in
+                guard let self = self else { return }
+                self.lowResEnabled = turningOn
+                self.saveStore?.flush()
+                self.refreshUserScripts()
+                self.webView.load(URLRequest(
+                    url: GameSchemeHandler.startURL,
+                    cachePolicy: .reloadIgnoringLocalCacheData))
+            }
         })
         present(alert, animated: true)
     }
@@ -1849,9 +1966,24 @@ final class GameViewController: UIViewController,
         virtualKeysView = VirtualKeysView(frame: view.bounds)
         virtualKeysView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         virtualKeysView.isHidden = true
-        virtualKeysView.keyHandler = { [weak self] type, key, code, keyCode in
-            let js = "window.__rmKey && window.__rmKey('\(type)','\(key)','\(code)',\(keyCode));"
-            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        virtualKeysView.keyHandler = {
+            [weak self] type, key, code, keyCode, name in
+            let js = "(window.__rmKey ? window.__rmKey(" +
+                "'\(type)','\(key)','\(code)',\(keyCode),'\(name)') " +
+                ": 'missing __rmKey');"
+            self?.webView.evaluateJavaScript(js) {
+                [weak self] result, error in
+                if let error = error {
+                    self?.recordNativeDiagnostic(
+                        "virtual key \(type) \(name) ERROR " +
+                        "\(error.localizedDescription)")
+                } else if String(describing: result)
+                            .contains("missing") {
+                    self?.recordNativeDiagnostic(
+                        "virtual key \(type) \(name) " +
+                        "result=\(String(describing: result))")
+                }
+            }
         }
         view.addSubview(virtualKeysView)
         view.bringSubviewToFront(menuButton)
@@ -1870,6 +2002,21 @@ final class GameViewController: UIViewController,
             return
         }
         decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFail navigation: WKNavigation!,
+                 withError error: Error) {
+        recordNativeDiagnostic(
+            "navigation didFail \(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        recordNativeDiagnostic(
+            "navigation didFailProvisional " +
+            "\(error.localizedDescription)")
     }
 
     /// WebContent process killed (almost always jetsam/memory on
@@ -1915,14 +2062,15 @@ final class GameViewController: UIViewController,
 // MARK: - Virtual keys overlay
 
 final class VirtualKeysView: UIView {
-    /// (type, key, code, keyCode)
-    var keyHandler: ((String, String, String, Int) -> Void)?
+    /// (type, key, code, keyCode, MV/MZ Input state name)
+    var keyHandler: ((String, String, String, Int, String) -> Void)?
 
     private struct KeySpec {
         var title: String
         var key: String
         var code: String
         var keyCode: Int
+        var name: String
     }
 
     override init(frame: CGRect) {
@@ -1953,10 +2101,14 @@ final class VirtualKeysView: UIView {
         button.widthAnchor.constraint(equalToConstant: 58).isActive = true
         button.heightAnchor.constraint(equalToConstant: 58).isActive = true
         let down = UIAction { [weak self] _ in
-            self?.keyHandler?("keydown", spec.key, spec.code, spec.keyCode)
+            button.backgroundColor = UIColor(white: 1, alpha: 0.35)
+            self?.keyHandler?("keydown", spec.key, spec.code,
+                              spec.keyCode, spec.name)
         }
         let up = UIAction { [weak self] _ in
-            self?.keyHandler?("keyup", spec.key, spec.code, spec.keyCode)
+            button.backgroundColor = UIColor(white: 0, alpha: 0.30)
+            self?.keyHandler?("keyup", spec.key, spec.code,
+                              spec.keyCode, spec.name)
         }
         button.addAction(down, for: .touchDown)
         button.addAction(up, for: [.touchUpInside, .touchUpOutside, .touchCancel])
@@ -1964,14 +2116,14 @@ final class VirtualKeysView: UIView {
     }
 
     private func build() {
-        let up = makeButton(KeySpec(title: "↑", key: "ArrowUp", code: "ArrowUp", keyCode: 38))
-        let down = makeButton(KeySpec(title: "↓", key: "ArrowDown", code: "ArrowDown", keyCode: 40))
-        let left = makeButton(KeySpec(title: "←", key: "ArrowLeft", code: "ArrowLeft", keyCode: 37))
-        let right = makeButton(KeySpec(title: "→", key: "ArrowRight", code: "ArrowRight", keyCode: 39))
-        let confirm = makeButton(KeySpec(title: "确定", key: "z", code: "KeyZ", keyCode: 90))
-        let cancel = makeButton(KeySpec(title: "取消", key: "x", code: "KeyX", keyCode: 88))
-        let menu = makeButton(KeySpec(title: "菜单", key: "Escape", code: "Escape", keyCode: 27))
-        let shift = makeButton(KeySpec(title: "冲刺", key: "Shift", code: "ShiftLeft", keyCode: 16))
+        let up = makeButton(KeySpec(title: "↑", key: "ArrowUp", code: "ArrowUp", keyCode: 38, name: "up"))
+        let down = makeButton(KeySpec(title: "↓", key: "ArrowDown", code: "ArrowDown", keyCode: 40, name: "down"))
+        let left = makeButton(KeySpec(title: "←", key: "ArrowLeft", code: "ArrowLeft", keyCode: 37, name: "left"))
+        let right = makeButton(KeySpec(title: "→", key: "ArrowRight", code: "ArrowRight", keyCode: 39, name: "right"))
+        let confirm = makeButton(KeySpec(title: "确定", key: "z", code: "KeyZ", keyCode: 90, name: "ok"))
+        let cancel = makeButton(KeySpec(title: "取消", key: "x", code: "KeyX", keyCode: 88, name: "cancel"))
+        let menu = makeButton(KeySpec(title: "菜单", key: "Escape", code: "Escape", keyCode: 27, name: "escape"))
+        let shift = makeButton(KeySpec(title: "冲刺", key: "Shift", code: "ShiftLeft", keyCode: 16, name: "shift"))
 
         let dpadRow = UIStackView(arrangedSubviews: [left, down, right])
         dpadRow.axis = .horizontal

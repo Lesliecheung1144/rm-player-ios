@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.11 build 12 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.11;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 12;") == 2)
+    check("version 1.12 build 13 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.12;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 13;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -382,8 +382,21 @@ def main():
           "reloadIgnoringLocalCacheData" in swift)
     check("case-insensitive resolve refuses ambiguous matches",
           "matches.count == 1" in handler)
-    check("low-res toggle reloads", "confirmToggleLowRes" in swift
-          and "webView.reload()" in swift)
+    check("low-res toggle flushes saves + cache-bypass load + logs",
+          "confirmToggleLowRes" in swift
+          and "low-res toggle on=" in swift
+          and "low-res DPR clamp FAIL" in swift
+          and "didFailProvisionalNavigation" in swift)
+    check("virtual keys: Input names + native ack logging",
+          all(s in swift for s in ['name: "up"', 'name: "ok"',
+              'name: "cancel"', 'name: "escape"', 'name: "shift"',
+              "virtual key", "Input._currentState"])
+          and "missing __rmKey" in swift)
+    check("overlay toggles: ack + bootstrap fallback + documentElement",
+          "setOverlay" in swift and "missing" in swift
+          and "__rmBootstrapInstalled" in swift
+          and "document.documentElement.appendChild(fpsDiv)" in swift
+          and "document.documentElement.appendChild(diagDiv)" in swift)
     check("canvas fit left to engine (no canvas stretch rule)",
           "canvas{" not in swift and "width:100%;height:100%" in swift)
     if m:
@@ -409,26 +422,29 @@ function run(fps, lowRes, withGraphics) {
   const metas = [{ name: 'viewport', content: 'width=device-width' }];
   global.__metas = metas;
   global.addEventListener = (t, f) => { (listeners['win:' + t] = listeners['win:' + t] || []).push(f); };
+  global.dispatchEvent = e => { (global.__dispatched = global.__dispatched || []).push(['win', e.type, e.keyCode]); return true; };
+  global.__dispatched = [];
   global.document = {
     body: null, documentElement: body, head: body,
     querySelector: () => metas[0],
     querySelectorAll: () => metas,
     createElement: () => ({ style: {}, textContent: '', parentNode: null }),
     addEventListener: (t, f) => { (listeners[t] = listeners[t] || []).push(f); },
-    dispatchEvent: () => true,
+    dispatchEvent: e => { (global.__dispatched = global.__dispatched || []).push(['doc', e.type, e.keyCode]); return true; },
   };
   global.performance = { now: () => now };
   global.requestAnimationFrame = cb => { rafCb = cb; return 1; };
   global.cancelAnimationFrame = () => { rafCb = null; };
   global.setInterval = (f) => { intervals.push(f); return intervals.length; };
   global.clearInterval = () => {};
-  global.KeyboardEvent = class {};
+  global.KeyboardEvent = class { constructor(type, opts) { this.type = type; Object.assign(this, opts); } };
   if (withGraphics) {
     global.Graphics = { width: 816, height: 624,
       _renderer: { resolution: 2, resized: null,
                    resize(w, h) { this.resized = [w, h]; } } };
   } else { delete global.Graphics; }
   delete global.__rmSetFps; delete global.SceneManager; delete global.WebAudio;
+  delete global.__rmBootstrapInstalled; delete global.Input;
   eval(js);
   const out = { dpr: globalThis.devicePixelRatio };
   // fire DOMContentLoaded with body present
@@ -448,6 +464,19 @@ function run(fps, lowRes, withGraphics) {
     global.__rmSetFps(false);
     out.divCountAfterOff = fpsDivs().length;
   }
+  global.Input = { _currentState: {} };
+  out.keyDownAck = global.__rmKey('keydown', 'ArrowUp', 'ArrowUp', 38, 'up');
+  out.inputUpHeld = global.Input._currentState.up;
+  out.keyUpAck = global.__rmKey('keyup', 'ArrowUp', 'ArrowUp', 38, 'up');
+  out.inputUpAfter = global.Input._currentState.up;
+  out.dispatched = global.__dispatched;
+  out.fpsAck = global.__rmSetFps(true);
+  out.fpsDivsAfterToggle = fpsDivs().length;
+  global.__rmSetFps(false);
+  out.diagAck = global.__rmSetDiag(true);
+  const diagDivs = body.children.filter(c => c.innerHTML);
+  out.diagPlaceholder = diagDivs.length ? diagDivs[diagDivs.length-1].innerHTML : '';
+  global.__rmSetDiag(false);
   intervals.forEach(f => { try { f(); } catch (e) {} });
   if (withGraphics) {
     out.rendererResolution = global.Graphics._renderer.resolution;
@@ -487,6 +516,18 @@ console.log(JSON.stringify({
             check("fps off by default", off["divCount"] == 0)
             check("viewport-fit=cover forced (safe-area env works)",
                   "viewport-fit=cover" in on["viewport"])
+            check("virtual key writes Input state, held until keyup",
+                  on["inputUpHeld"] is True and on["inputUpAfter"] is False
+                  and "Input.up=true" in on["keyDownAck"])
+            check("virtual key dispatched to document and window",
+                  ["doc", "keydown", 38] in on["dispatched"]
+                  and ["win", "keydown", 38] in on["dispatched"]
+                  and ["doc", "keyup", 38] in on["dispatched"])
+            check("overlay toggles ack + show immediately",
+                  on["fpsAck"] == "fps on"
+                  and on["fpsDivsAfterToggle"] >= 1
+                  and on["diagAck"] == "diag on"
+                  and "诊断日志已开启" in on["diagPlaceholder"])
             check("pixi renderer dropped to 1x + logical resize",
                   on["rendererResolution"] == 1
                   and on["rendererResized"] == [816, 624])
@@ -666,7 +707,7 @@ global.document = {
   createElement: () => ({ style: {}, textContent: '', innerHTML: '', parentNode: null,
                           canPlayType: t => t.includes('mp4') ? 'maybe' : '' }),
   addEventListener: (t, f) => { (docListeners[t] = docListeners[t] || []).push(f); },
-  dispatchEvent: () => true,
+  dispatchEvent: e => { (global.__dispatched = global.__dispatched || []).push(['doc', e.type, e.keyCode]); return true; },
 };
 global.performance = { now: () => 1234 };
 global.requestAnimationFrame = () => 1;
@@ -676,7 +717,7 @@ global.setInterval = f => { intervals.push(f); return intervals.length; };
 global.clearInterval = () => {};
 let fakeNow = 100000;
 Date.now = () => fakeNow;
-global.KeyboardEvent = class {};
+global.KeyboardEvent = class { constructor(type, opts) { this.type = type; Object.assign(this, opts); } };
 class FakeAudioContext {
   constructor() { this.state = 'interrupted'; this.sampleRate = 48000;
                   this.destination = {}; this._l = {}; }
