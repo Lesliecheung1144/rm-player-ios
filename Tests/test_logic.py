@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.18 build 19 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.18;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 19;") == 2)
+    check("version 1.19 build 20 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.19;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 20;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -1324,6 +1324,19 @@ eval(bootstrap);
     check("save identity = folder name + relative path (not abs path)",
           "picked.lastPathComponent" in store_swift
           and "picked.path +" not in store_swift)
+    check("save isolation v1.19: strict meta + quarantine + namespaced LS",
+          "quarantineForeignDuplicateIfNeeded" in save_swift
+          and "quarantine-foreign-" in save_swift
+          and 'meta["folder"] == myFolder' in save_swift
+          and "__rm_ls_" in save_swift
+          and "identityNote" in save_swift
+          and "real.clear()" not in save_swift)
+    check("MZ detect v1.19: rmmz_core.js fallback when only main.js",
+          "rmmz_core.js" in store_swift and "rpg_core.js" in store_swift)
+    check("JSON.parse empty guard v1.19 in bootstrap",
+          "__rmJsonParseGuard" in swift
+          and "JSON.parse empty input" in swift
+          and "invalid input rethrown" in swift)
     check("orphaned save recovery: scan, richest, copy not move, meta guard",
           "recoverOrphanedSavesIfEmpty" in save_swift
           and "identity.json" in save_swift
@@ -1367,11 +1380,17 @@ function run(meta, preload, realInit) {
 }
 const out = {};
 // 1) migration: native wins, missing real keys imported, marker queued
-let r = run({migrated: false, keys: 1, bytes: 10},
+let r = run({migrated: false, keys: 1, bytes: 10, dir: 'abcd1234',
+             identitySeed: 'GameB|', folder: 'GameB'},
             {'RPG File1': 'native-save'},
-            {'RPG File1': 'old-save', 'RPG Global': 'global-data'});
+            {'__rm_ls_abcd1234_RPG File1': 'old-save',
+             '__rm_ls_abcd1234_RPG Global': 'global-data',
+             'RPG File99': 'foreign-game-save',
+             '__rm_ls_ffff0000_RPG File98': 'other-game-save'});
 out.migNativeWins = localStorage.getItem('RPG File1');
 out.migImported = localStorage.getItem('RPG Global');
+out.migForeign = localStorage.getItem('RPG File99');
+out.migOther = localStorage.getItem('RPG File98');
 out.migSent = r.sent;
 out.migDiag = global.__rmDiagLog.map(e => e.msg);
 // 2) sync semantics + write merging + proxy property access
@@ -1425,16 +1444,19 @@ console.log(JSON.stringify(out));
                   r["migNativeWins"] == "native-save")
             check("migration: missing real keys imported",
                   r["migImported"] == "global-data")
+            check("migration: foreign/legacy keys NEVER imported (v1.19)",
+                  r["migForeign"] is None and r["migOther"] is None)
             mig_entries = {}
             for m_ in r["migSent"]:
                 if m_.get("op") == "batch":
                     mig_entries.update(m_["entries"])
             check("migration: imported + marker posted to native",
                   mig_entries.get("RPG Global") == "global-data"
-                  and mig_entries.get("__rm_migrated_v1") == "1"
+                  and mig_entries.get("__rm_migrated_v1") == "src=GameB|"
                   and "RPG File1" not in mig_entries)
             check("migration logged",
-                  any("migrated 1 localStorage keys" in m_
+                  any("migration source identity=GameB|" in m_
+                      and "skipped 2 foreign" in m_
                       for m_ in r["migDiag"]))
             check("shim sync get/set + proxy property access",
                   r["syncGet"] == "v2-final" and r["proxyGet"] == "cfg"

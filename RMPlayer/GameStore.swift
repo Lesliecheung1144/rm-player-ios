@@ -202,6 +202,19 @@ final class GameStore {
         var engine = "未知"
         if scripts.contains(where: { $0.contains("rmmz_") }) { engine = "MZ" }
         else if scripts.contains(where: { $0.contains("rpg_") }) { engine = "MV" }
+        else {
+            // MZ index.html often references only main.js, which
+            // loads the core scripts itself; judge by the core
+            // files actually present in js/.
+            let jsDir = root.appendingPathComponent("js", isDirectory: true)
+            if fm.fileExists(atPath: jsDir.appendingPathComponent(
+                "rmmz_core.js").path) {
+                engine = "MZ"
+            } else if fm.fileExists(atPath: jsDir.appendingPathComponent(
+                "rpg_core.js").path) {
+                engine = "MV"
+            }
+        }
 
         var score = present * 20
         if root.lastPathComponent.lowercased() == "www" { score += 40 }

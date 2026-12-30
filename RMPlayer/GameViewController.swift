@@ -283,6 +283,38 @@ final class GameViewController: UIViewController,
       var __rmPhysicalMemoryMB = \#(physicalMemoryMB);
       var __rmImageFileCount = \#(imageFileCount);
       var __rmPreviousTermination = "\#(previousTermination)";
+      // Plugin empty-parameter guard: some plugins JSON.parse a
+      // parameter that is empty/missing in web mode and the whole
+      // game dies at boot (device 2026-12-30 MZ game:
+      // PANDA_ProgressTextWindow JSON Parse error Unexpected EOF).
+      // Empty/undefined/null/whitespace -> {} with rate-limited
+      // warn; valid JSON untouched; invalid JSON still throws
+      // (and is logged) so real data corruption stays visible.
+      if (!window.__rmJsonParseGuard) {
+        window.__rmJsonParseGuard = true;
+        var __rmNativeJsonParse = JSON.parse;
+        var __rmJsonEmptyWarns = 0;
+        JSON.parse = function(text, reviver) {
+          if (text === undefined || text === null ||
+              (typeof text === 'string' && text.trim() === '')) {
+            if (__rmJsonEmptyWarns < 5 && window.__rmDiag) {
+              __rmJsonEmptyWarns++;
+              window.__rmDiag('JSON.parse empty input -> {} ' +
+                '(plugin parameter guard)', 'warn');
+            }
+            return {};
+          }
+          try {
+            return __rmNativeJsonParse.call(JSON, text, reviver);
+          } catch (e) {
+            if (window.__rmDiag) {
+              window.__rmDiag('JSON.parse invalid input rethrown: ' +
+                String(text).slice(0, 80), 'warn');
+            }
+            throw e;
+          }
+        };
+      }
       if (window.__rmDiag) {
         window.__rmDiag('shell: previous termination=' +
           __rmPreviousTermination + ' physicalMemoryMB=' +

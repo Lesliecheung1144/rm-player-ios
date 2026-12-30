@@ -38,6 +38,8 @@ final class SaveStore {
     /// prefix + recovered key count, surfaced in the diag log.
     private(set) var recoveredFrom: String?
     private(set) var recoveredKeys = 0
+    private(set) var quarantinedKeys = 0
+    private(set) var identityNote = "identity unchecked"
     /// Load diagnostics for the 0-keys mystery (device v1.15:
     /// ready with 0 keys, migrated=yes): distinguishes missing
     /// file / corrupt JSON / marker-only store (cleared) so the
@@ -57,12 +59,69 @@ final class SaveStore {
         directory = Self.baseDirectory()
             .appendingPathComponent(identity, isDirectory: true)
         load()
+        quarantineForeignDuplicateIfNeeded()
         recoverOrphanedSavesIfEmpty()
         writeIdentityMeta()
     }
 
     private var realKeyCount: Int {
         values.keys.filter { $0 != Self.migratedMarkerKey }.count
+    }
+
+    private var myFolder: String {
+        identitySeed.split(separator: "|").first.map(String.init) ?? identitySeed
+    }
+
+    /// Cleanup for saves already contaminated by cross-game
+    /// migration/recovery (device 2026-12-30: a new MZ game
+    /// preloaded another game's exact 6 keys / 160527 bytes and a
+    /// plugin crashed parsing foreign data). If this store's real
+    /// key/value set is byte-identical to a store whose identity
+    /// meta names a DIFFERENT folder, it is a copy, not this
+    /// game's progress: quarantine it as a backup file inside
+    /// this game's directory (never delete), start clean, and
+    /// keep the migrated marker so shared localStorage cannot
+    /// re-import the foreign keys.
+    private func quarantineForeignDuplicateIfNeeded() {
+        guard realKeyCount > 0 else {
+            identityNote = "identity folder=\(myFolder) empty store"
+            return
+        }
+        let fm = FileManager.default
+        let base = Self.baseDirectory()
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: base, includingPropertiesForKeys: nil) else { return }
+        let mine = values.filter { $0.key != Self.migratedMarkerKey }
+        for dir in dirs where dir.lastPathComponent != identity {
+            let metaFile = dir.appendingPathComponent("identity.json")
+            guard let mdata = try? Data(contentsOf: metaFile),
+                  let meta = try? JSONSerialization.jsonObject(with: mdata)
+                      as? [String: String],
+                  let folder = meta["folder"], folder != myFolder,
+                  let data = try? Data(contentsOf:
+                      dir.appendingPathComponent("store.json")),
+                  let dict = try? JSONSerialization.jsonObject(with: data)
+                      as? [String: String] else { continue }
+            let theirs = dict.filter { $0.key != Self.migratedMarkerKey }
+            guard theirs == mine else { continue }
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backup = directory.appendingPathComponent(
+                "quarantine-foreign-\(stamp).json")
+            try? fm.createDirectory(at: directory,
+                                    withIntermediateDirectories: true)
+            if (try? Data(contentsOf: storeFile)) != nil {
+                try? fm.copyItem(at: storeFile, to: backup)
+            }
+            quarantinedKeys = mine.count
+            identityNote = "identity folder=\(myFolder) QUARANTINED " +
+                "\(mine.count) foreign keys identical to folder=" +
+                "\(folder); backup=\(backup.lastPathComponent)"
+            values = [Self.migratedMarkerKey: "quarantined"]
+            writeNow()
+            NSLog("RMPlayer: \(identityNote)")
+            return
+        }
+        identityNote = "identity folder=\(myFolder) store owned"
     }
 
     /// If this identity's store is empty but another save directory
@@ -83,17 +142,19 @@ final class SaveStore {
         guard let dirs = try? fm.contentsOfDirectory(
             at: base, includingPropertiesForKeys: [.isDirectoryKey])
         else { return }
-        let myFolder = identitySeed.split(separator: "|").first
-            .map(String.init) ?? identitySeed
         var best: (dir: URL, values: [String: String], keys: Int)?
         for dir in dirs where dir.lastPathComponent != identity {
             let metaFile = dir.appendingPathComponent("identity.json")
-            if let data = try? Data(contentsOf: metaFile),
-               let meta = try? JSONSerialization.jsonObject(with: data)
-                   as? [String: String],
-               let folder = meta["folder"], folder != myFolder {
-                continue // another game's store: never adopt
-            }
+            // STRICT (v1.19): only a store whose meta explicitly
+            // names THIS folder may be adopted. No meta (legacy),
+            // unreadable meta, or a different folder = never
+            // recover into an empty new game. The old
+            // legacy-no-meta adoption let one game's saves be
+            // copied into a brand-new game.
+            guard let data = try? Data(contentsOf: metaFile),
+                  let meta = try? JSONSerialization.jsonObject(with: data)
+                      as? [String: String],
+                  meta["folder"] == myFolder else { continue }
             let file = dir.appendingPathComponent("store.json")
             guard let data = try? Data(contentsOf: file),
                   let dict = try? JSONSerialization.jsonObject(with: data)
@@ -108,6 +169,7 @@ final class SaveStore {
         for (key, value) in found.values where values[key] == nil {
             values[key] = value
         }
+        identityNote += "; recovered same-folder orphan"
         recoveredFrom = String(found.dir.lastPathComponent.prefix(8))
         recoveredKeys = found.keys
         writeNow()
@@ -226,6 +288,10 @@ final class SaveStore {
             "large": totalBytes > Self.largePreloadThreshold,
             "dropped": dropped,
             "loadNote": loadNote,
+            "identitySeed": identitySeed,
+            "folder": myFolder,
+            "identityNote": identityNote,
+            "quarantinedKeys": quarantinedKeys,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: meta),
            let json = String(data: data, encoding: .utf8) {
@@ -380,15 +446,24 @@ enum SaveBridgeJS {
   // that native does not have yet (native wins on conflict). The
   // marker is written through the same bridge, so later launches
   // skip migration and cleared saves stay cleared.
+  // Real localStorage is SHARED by every game (one rmgame://
+  // origin). Importing it wholesale carried game A's saves into
+  // brand-new game B (device 2026-12-30). Migration now only
+  // reads keys namespaced for THIS identity
+  // (__rm_ls_<dir>_<key>, written by the mirror below); legacy
+  // unnamespaced keys have unknown ownership and are NEVER
+  // imported into a new game.
+  var lsPrefix = '__rm_ls_' + (meta.dir || 'unknown') + '_';
   if (!meta.migrated && real) {
-    var migratedKeys = 0, migratedBytes = 0;
+    var migratedKeys = 0, migratedBytes = 0, skippedForeign = 0;
     try {
       for (var i = 0; i < real.length; i++) {
-        var k = real.key(i);
-        if (k === null || Object.prototype.hasOwnProperty.call(data, k)) {
-          continue;
-        }
-        var v = real.getItem(k);
+        var rk = real.key(i);
+        if (rk === null) continue;
+        if (rk.indexOf(lsPrefix) !== 0) { skippedForeign++; continue; }
+        var k = rk.slice(lsPrefix.length);
+        if (Object.prototype.hasOwnProperty.call(data, k)) continue;
+        var v = real.getItem(rk);
         if (v === null) continue;
         data[k] = v;
         queueWrite(k, v);
@@ -396,12 +471,13 @@ enum SaveBridgeJS {
         migratedBytes += k.length + v.length;
       }
     } catch (e) { diag('save migration read failed: ' + e, 'warn'); }
-    queueWrite('__rm_migrated_v1', '1');
+    queueWrite('__rm_migrated_v1',
+               'src=' + (meta.identitySeed || meta.folder || '?'));
     flush();
-    if (migratedKeys) {
-      diag('save bridge: migrated ' + migratedKeys + ' localStorage ' +
-           'keys (' + migratedBytes + ' chars) to native storage');
-    }
+    diag('save bridge: migration source identity=' +
+         (meta.identitySeed || '?') + ' imported=' + migratedKeys +
+         ' keys (' + migratedBytes + ' chars), skipped ' +
+         skippedForeign + ' foreign/legacy localStorage keys');
   }
   if (meta.large) {
     diag('save bridge: preload ' + meta.bytes + ' bytes in chunks ' +
@@ -417,6 +493,10 @@ enum SaveBridgeJS {
        (meta.recoveredKeys
          ? ', recovered ' + meta.recoveredKeys + ' keys from dir ' +
            meta.recoveredFrom
+         : '') +
+       ', ' + (meta.identityNote || 'identity ?') +
+       (meta.quarantinedKeys
+         ? ', quarantined ' + meta.quarantinedKeys + ' foreign keys'
          : '') +
        (Object.keys(data).length === 0
          ? ' [0 keys: ' + (meta.loadNote || 'no native note') +
@@ -436,20 +516,29 @@ enum SaveBridgeJS {
       // Best-effort mirror of small values into real localStorage as
       // a downgrade backup; quota errors are expected and ignored.
       if (real && v.length < 1048576) {
-        try { real.setItem(k, v); } catch (e) {}
+        try { real.setItem(lsPrefix + k, v); } catch (e) {}
       }
     },
     removeItem: function(k) {
       k = String(k);
       delete data[k];
       queueWrite(k, null);
-      if (real) { try { real.removeItem(k); } catch (e) {} }
+      if (real) { try { real.removeItem(lsPrefix + k); } catch (e) {} }
     },
     clear: function() {
       data = {};
       pending = {};
       post({ op: 'clear' });
-      if (real) { try { real.clear(); } catch (e) {} }
+      if (real) {
+        try {
+          var own = [];
+          for (var i = 0; i < real.length; i++) {
+            var rk = real.key(i);
+            if (rk && rk.indexOf(lsPrefix) === 0) own.push(rk);
+          }
+          own.forEach(function(rk) { real.removeItem(rk); });
+        } catch (e) {}
+      }
     },
     key: function(i) {
       var keys = Object.keys(data);
