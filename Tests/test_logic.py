@@ -77,6 +77,8 @@ AUDIO_FALLBACK = {
     "oga": ["ogg", "m4a", "mp3", "wav"], "opus": ["ogg", "m4a", "mp3"],
     "mp3": ["ogg", "m4a", "wav"], "wav": ["ogg", "m4a", "mp3"],
     "aac": ["m4a", "ogg", "mp3"], "ogg_": ["m4a_"], "m4a_": ["ogg_"],
+    "rpgmvo": ["rpgmvm", "ogg", "m4a"], "rpgmvm": ["rpgmvo", "m4a", "ogg"],
+    "rpgmvp": ["png_", "png"], "png_": ["rpgmvp", "png"],
 }
 def audio_fallback(parts, root):
     last = parts[-1]
@@ -231,6 +233,9 @@ def main():
     st, hd, body = fetch(port, "/audio/test.ogg")
     check("ogg request falls back to m4a file",
           st == 200 and hd.get("Content-Type") == "audio/mp4")
+    st, hd, body = fetch(port, "/audio/bgm/Title.rpgmvm")
+    check("rpgmvm request falls back to rpgmvo file",
+          st == 200 and body.startswith(b"RPGMV-ENCRYPTED"))
     st, hd, body = fetch(port, "/audio/missing.m4a")
     check("missing audio still 404", st == 404)
     st, hd, body = fetch(port, "/img/missing.png")
@@ -254,9 +259,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.1 build 2 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.1;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 2;") == 2)
+    check("version 1.2 build 3 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.2;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 3;") == 2)
     app_delegate = open(os.path.join(os.path.dirname(swift_path),
                                      "AppDelegate.swift"),
                         encoding="utf-8").read()

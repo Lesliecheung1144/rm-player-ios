@@ -63,9 +63,16 @@ enum RangeAndMime {
         case "mp3": return ["ogg", "m4a", "wav"]
         case "wav": return ["ogg", "m4a", "mp3"]
         case "aac": return ["m4a", "ogg", "mp3"]
-        // RPG Maker encrypted audio variants.
+        // RPG Maker encrypted audio variants. MV on mobile requests
+        // .rpgmvm (encrypted m4a) even when the pack only ships
+        // .rpgmvo (encrypted ogg) -- observed in the wild 2026-12-30.
         case "ogg_": return ["m4a_"]
         case "m4a_": return ["ogg_"]
+        case "rpgmvo": return ["rpgmvm", "ogg", "m4a"]
+        case "rpgmvm": return ["rpgmvo", "m4a", "ogg"]
+        // Encrypted image variants, same idea.
+        case "rpgmvp": return ["png_", "png"]
+        case "png_": return ["rpgmvp", "png"]
         default: return []
         }
     }
