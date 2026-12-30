@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.21 build 22 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.21;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 22;") == 2)
+    check("version 1.22 build 23 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.22;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 23;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -1340,11 +1340,18 @@ eval(bootstrap);
           and "advanced" in store_swift
           and "refreshRestoredDiagnostics" in swift
           and "detectEngine(root: root" in swift)
-    check("JSON.parse guard v1.21: compat proxy + invalid aggregated",
+    check("JSON.parse guard v1.22: compat proxy, param-conversion "
+          "bypass, caller diag, invalid aggregated",
           "__rmJsonParseGuard" in swift
           and "__rmMakeCompatRoot" in swift
           and "__rmMakeCompatValue" in swift
           and "JSON.parse empty input -> compat" in swift
+          and "param-conversion bypass" in swift
+          and "PluginCommonBase" in swift
+          and "convertParameter" in swift
+          and "__rmJsonParamBypassCount" in swift
+          and "__rmJsonCallerFrame" in swift
+          and "caller=" in swift
           and "__rmJsonInvalidCount % 100" in swift)
     # Node: simulate WindowBackImage / ProgressText plugin usage
     # against the exact guard block extracted from the shell.
@@ -1355,7 +1362,8 @@ eval(bootstrap);
     _harness = r"""
 const fs = require('fs');
 global.window = globalThis;
-global.__rmDiag = function() {};
+const diagMsgs = [];
+global.__rmDiag = function(msg) { diagMsgs.push(String(msg)); };
 eval(fs.readFileSync(process.argv[2], 'utf8'));
 const out = {};
 const list = JSON.parse('');
@@ -1406,17 +1414,103 @@ out.keysLen = Object.keys(root).length;
 out.valid = JSON.parse('{"a":[1,2]}').a[1];
 try { JSON.parse('opponentsUnit'); out.invalidThrew = false; }
 catch (e) { out.invalidThrew = true; }
+// v1.22: PluginCommonBase parameter conversion must NOT get the
+// compat proxy for empty input; unset fields stay '' (falsy) so
+// plugin guards like `if (data.FontFace)` skip as authored.
+// The converter lives in a real PluginCommonBase.js file so the
+// call stack carries that filename, like on device.
+const pcb = require(process.argv[3]);
+out.convertEmpty = pcb.convertParameter('');
+out.convertPlain = pcb.convertParameter('abc');
+out.convertNumber = pcb.convertParameter('123');
+out.convertBool = pcb.convertParameter('true');
+const param = pcb.createParameter({
+  windowImageInfo: JSON.stringify([
+    JSON.stringify({ WindowClass: 'Window_TitleCommand',
+                     FontFace: '' }),
+    JSON.stringify({ WindowClass: 'Window_Help',
+                     FontFace: 'myfont.ttf' }),
+  ]),
+});
+let wiCount = 0, wiFont = null, wiCrashed = false;
+try {
+  param.windowImageInfo.forEach(function(data) {
+    wiCount++;
+    if (data.FontFace) {
+      wiFont = data.FontFace.replace(/\..*/, '');
+    }
+  });
+} catch (e) { wiCrashed = true; }
+out.wiCount = wiCount;
+out.wiFont = wiFont;
+out.wiCrashed = wiCrashed;
+out.wiFirstFontFace = param.windowImageInfo[0].FontFace;
+// Bypass logging is aggregated (first, then every 100th), and
+// compat-proxy logging carries the caller frame.
+const bypassBefore = diagMsgs.filter(
+  m => m.indexOf('param-conversion bypass') >= 0).length;
+for (let i = 0; i < 150; i++) pcb.convertParameter('');
+out.bypassLogsAdded = diagMsgs.filter(
+  m => m.indexOf('param-conversion bypass') >= 0).length
+  - bypassBefore;
+out.compatCallerLogged = diagMsgs.some(
+  m => m.indexOf('JSON.parse empty input -> compat') >= 0
+       && m.indexOf('caller=') >= 0
+       && m.indexOf('harness') >= 0);
+out.bypassCallerLogged = diagMsgs.some(
+  m => m.indexOf('param-conversion bypass') >= 0
+       && m.indexOf('caller=') >= 0
+       && m.indexOf('PluginCommonBase.js') >= 0);
 Promise.resolve(root).then(function(v) {
   out.notThenable = v === root;
   console.log(JSON.stringify(out));
 });
 """
+    # Simulated PluginCommonBase parameter conversion, in a file
+    # literally named PluginCommonBase.js so stack frames match
+    # the on-device caller the guard keys on.
+    _pcb = r"""
+function convertParameter(value) {
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  try {
+    var parsed = JSON.parse(value);
+    if (Array.isArray(parsed)) {
+      return parsed.map(function(v) { return convertParameter(v); });
+    }
+    if (parsed && typeof parsed === 'object') {
+      var out = {};
+      Object.keys(parsed).forEach(function(k) {
+        out[k] = convertParameter(parsed[k]);
+      });
+      return out;
+    }
+    return parsed;
+  } catch (e) {
+    return value;
+  }
+}
+function createParameter(params) {
+  var out = {};
+  Object.keys(params).forEach(function(k) {
+    out[k] = convertParameter(params[k]);
+  });
+  return out;
+}
+module.exports = {
+  convertParameter: convertParameter,
+  createParameter: createParameter,
+  PluginManagerEx: { createParameter: createParameter },
+};
+"""
     with _tf2.TemporaryDirectory() as _td:
         _gf = os.path.join(_td, "guard.js")
         _hf = os.path.join(_td, "harness.js")
+        _pf = os.path.join(_td, "PluginCommonBase.js")
         open(_gf, "w", encoding="utf-8").write(_guard)
         open(_hf, "w", encoding="utf-8").write(_harness)
-        _proc = _sp2.run(["node", _hf, _gf],
+        open(_pf, "w", encoding="utf-8").write(_pcb)
+        _proc = _sp2.run(["node", _hf, _gf, _pf],
                          capture_output=True, text=True, timeout=30)
     check("compat proxy node harness runs", _proc.returncode == 0)
     if _proc.returncode == 0:
@@ -1444,6 +1538,21 @@ Promise.resolve(root).then(function(v) {
               and _r["keysLen"] == 0 and _r["valid"] == 2
               and _r["invalidThrew"] is True
               and _r["notThenable"] is True)
+        check("v1.22 param conversion: empty field stays '' "
+              "(no proxy pollution)",
+              _r["convertEmpty"] == ""
+              and _r["convertPlain"] == "abc"
+              and _r["convertNumber"] == 123
+              and _r["convertBool"] is True)
+        check("v1.22 WindowBackImage struct: FontFace='' skipped, "
+              "set font still replace()s, no crash",
+              _r["wiCount"] == 2 and _r["wiCrashed"] is False
+              and _r["wiFont"] == "myfont"
+              and _r["wiFirstFontFace"] == "")
+        check("v1.22 diag: caller frame logged, bypass aggregated",
+              _r["compatCallerLogged"] is True
+              and _r["bypassCallerLogged"] is True
+              and _r["bypassLogsAdded"] <= 2)
     check("orphaned save recovery: scan, richest, copy not move, meta guard",
           "recoverOrphanedSavesIfEmpty" in save_swift
           and "identity.json" in save_swift

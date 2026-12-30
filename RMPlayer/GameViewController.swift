@@ -296,11 +296,43 @@ final class GameViewController: UIViewController,
       // returns a universal compat proxy (below). Valid JSON is
       // untouched; invalid JSON still throws (aggregated log) so
       // real data corruption stays visible.
+      //
+      // v1.22 narrowing: the proxy must NOT leak into
+      // PluginCommonBase parameter conversion. Its
+      // convertParameter probe-parses every parameter value and
+      // relies on JSON.parse('') throwing to keep an unset field
+      // as '' (falsy). Returning the proxy turned unset struct
+      // fields (e.g. WindowBackImage FontFace) into a truthy
+      // value with no replace method after conversion, bypassing
+      // the plugin's own `if (data.FontFace)` guard and crashing
+      // at boot on device (v1.20 [] and v1.21 proxy alike). So
+      // when the call stack shows parameter conversion, empty
+      // input keeps native behaviour (throws); only plugins
+      // parsing empty input directly get the compat proxy.
       if (!window.__rmJsonParseGuard) {
         window.__rmJsonParseGuard = true;
         var __rmNativeJsonParse = JSON.parse;
         var __rmJsonEmptyWarns = 0;
         var __rmJsonInvalidCount = 0;
+        var __rmJsonParamBypassCount = 0;
+        // Top caller frame (file:line) from a stack string, for
+        // diagnostics: which plugin parsed empty input. Skips
+        // this guard's own frames; truncated so logs stay short.
+        var __rmJsonCallerFrame = function(stack) {
+          var lines = String(stack || '').split('\n');
+          for (var i = 0; i < lines.length; i++) {
+            var line = lines[i].trim();
+            if (!line || line === 'Error' ||
+                line.indexOf('__rmJsonCallerFrame') >= 0 ||
+                line.indexOf('__rmJsonParseGuardFn') >= 0 ||
+                line.indexOf('JSON.parse') >= 0) {
+              continue;
+            }
+            if (line.indexOf('at ') === 0) line = line.slice(3);
+            return line.slice(0, 120);
+          }
+          return 'unknown';
+        };
         var __rmCompatStringMethods = {
           replace: 1, replaceAll: 1, split: 1, trim: 1,
           trimStart: 1, trimEnd: 1, toUpperCase: 1,
@@ -517,13 +549,31 @@ final class GameViewController: UIViewController,
           });
           return proxy;
         };
-        JSON.parse = function(text, reviver) {
+        JSON.parse = function __rmJsonParseGuardFn(text, reviver) {
           if (text === undefined || text === null ||
               (typeof text === 'string' && text.trim() === '')) {
+            var stack = '';
+            try { stack = (new Error()).stack || ''; } catch (e) {}
+            // Parameter conversion (PluginCommonBase) must see
+            // the native throw so unset fields stay '' (see
+            // v1.22 note above); do not hand it the proxy.
+            if (/PluginCommonBase\.js|createParameter|convertParameter|PluginManagerEx/.test(stack)) {
+              __rmJsonParamBypassCount++;
+              if ((__rmJsonParamBypassCount === 1 ||
+                   __rmJsonParamBypassCount % 100 === 0) &&
+                  window.__rmDiag) {
+                window.__rmDiag('JSON.parse empty input -> native ' +
+                  'throw (param-conversion bypass x' +
+                  __rmJsonParamBypassCount + ', aggregated) caller=' +
+                  __rmJsonCallerFrame(stack), 'warn');
+              }
+              return __rmNativeJsonParse.call(JSON, text, reviver);
+            }
             if (__rmJsonEmptyWarns < 5 && window.__rmDiag) {
               __rmJsonEmptyWarns++;
               window.__rmDiag('JSON.parse empty input -> compat ' +
-                'proxy (universal plugin parameter guard)', 'warn');
+                'proxy (universal plugin parameter guard) caller=' +
+                __rmJsonCallerFrame(stack), 'warn');
             }
             return __rmMakeCompatRoot();
           }
