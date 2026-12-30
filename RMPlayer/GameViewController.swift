@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import WebKit
 import UniformTypeIdentifiers
@@ -394,6 +395,27 @@ final class GameViewController: UIViewController,
           }
         } catch (e) {}
       }
+      // v1.17: JS destination route can be dead while the
+      // context reports running and even a direct-to-destination
+      // fallback source is inaudible (device v1.16: peak=0,
+      // fallback playing, still silent, system volume=0.15).
+      // Ask native to hard-reset the AVAudioSession
+      // (deactivate -> ambient -> deactivate -> playback ->
+      // activate), then re-measure. Still silent after that:
+      // native prompts a reload (back to title, saves kept)
+      // instead of silently looping recovery forever.
+      var __rmHardResetTried = false;
+      function __rmNotifyNativeAudio(payload) {
+        try {
+          if (window.webkit && window.webkit.messageHandlers &&
+              window.webkit.messageHandlers.rmAudio) {
+            window.webkit.messageHandlers.rmAudio
+              .postMessage(payload);
+            return true;
+          }
+        } catch (e) {}
+        return false;
+      }
       function __rmBgmStalled() {
         try {
           var am = window.AudioManager;
@@ -560,10 +582,10 @@ final class GameViewController: UIViewController,
           return false;
         });
       };
-      function __rmSampleOutputPeak(done) {
+      function __rmSampleOutputPeak(done, tapNode, label) {
         var ctx = __rmCollectContexts()[0];
-        var master = window.WebAudio &&
-          WebAudio._masterGainNode;
+        var master = tapNode || (window.WebAudio &&
+          WebAudio._masterGainNode);
         if (!ctx || !master || !ctx.createAnalyser) {
           __rmDiagLog('audio: output peak unavailable ' +
             '(no ctx/master/analyser)', 'warn');
@@ -602,13 +624,14 @@ final class GameViewController: UIViewController,
             clearInterval(iv);
             try { master.disconnect(analyser); } catch (e) {}
             __rmDiagLog('audio: output peak=' +
-              peak.toFixed(4) + ' over 1.2s');
+              peak.toFixed(4) + ' over 1.2s' +
+              (label ? ' (' + label + ')' : ''));
             done(peak);
           }
         }, 100);
       }
       window.__rmSampleOutputPeak = __rmSampleOutputPeak;
-      function __rmVerifyBgm(gen, alreadyForced) {
+      function __rmVerifyBgm(gen, alreadyForced, stage) {
         var delay = (typeof window.__rmVerifyDelayMs === 'number')
           ? window.__rmVerifyDelayMs : 1000;
         setTimeout(function() {
@@ -634,11 +657,36 @@ final class GameViewController: UIViewController,
                 bgmCopy[k2] = am._currentBgm[k2];
               }
               __rmSampleOutputPeak(function(peak) {
-                if (peak !== null && peak < 0.001 &&
-                    !__rmFallbackBgm) {
+                if (peak === null) return;
+                if (peak >= 0.001) {
+                  __rmHardResetTried = false;
+                  __rmDiagLog('audio: output audible ' +
+                    '(peak=' + peak.toFixed(4) + ')');
+                  return;
+                }
+                // peak ~0 while engine claims playing.
+                if (!__rmHardResetTried && stage !== 'fallback') {
+                  __rmHardResetTried = true;
                   __rmDiagLog('audio: engine playing but ' +
                     'output silent (peak=' + peak.toFixed(4) +
-                    '); starting fallback player', 'error');
+                    '); JS destination route suspected dead, ' +
+                    'requesting native session hard reset ' +
+                    '(check system volume too)', 'error');
+                  __rmStopFallbackBgm('hard-reset');
+                  var sent = __rmNotifyNativeAudio({
+                    type: 'hard-reset', bgm: bgmCopy.name });
+                  __rmDiagLog('audio: hard-reset bridge ' +
+                    (sent ? 'sent' : 'UNAVAILABLE'), 'warn');
+                  setTimeout(function() {
+                    __rmForceRestartBgm('after-hard-reset');
+                    __rmVerifyBgm(gen, true, 'after-hard-reset');
+                  }, 800);
+                  return;
+                }
+                if (stage !== 'fallback' && !__rmFallbackBgm) {
+                  __rmDiagLog('audio: still silent after ' +
+                    'hard reset; starting fallback player',
+                    'error');
                   try {
                     if (typeof am.stopBgm === 'function') {
                       am.stopBgm();
@@ -647,7 +695,33 @@ final class GameViewController: UIViewController,
                   // stopBgm may clear _currentBgm; restore so
                   // the engine still knows the current track.
                   am._currentBgm = bgmCopy;
-                  window.__rmStartFallbackBgm(bgmCopy);
+                  window.__rmStartFallbackBgm(bgmCopy)
+                    .then(function(ok) {
+                      if (!ok || !__rmFallbackBgm) return;
+                      __rmSampleOutputPeak(function(fpeak) {
+                        if (fpeak !== null && fpeak < 0.001) {
+                          __rmDiagLog('audio: fallback also ' +
+                            'silent (peak=' +
+                            fpeak.toFixed(4) + '); destination ' +
+                            'route dead, prompting reload',
+                            'error');
+                          __rmNotifyNativeAudio({
+                            type: 'silent-reload-prompt',
+                            bgm: bgmCopy.name });
+                        } else if (fpeak !== null) {
+                          __rmDiagLog('audio: fallback output ' +
+                            'audible (peak=' +
+                            fpeak.toFixed(4) + '); if still ' +
+                            'inaudible check system volume');
+                        }
+                      }, __rmFallbackBgm.gain, 'fallback');
+                    });
+                  return;
+                }
+                if (stage === 'fallback') {
+                  __rmNotifyNativeAudio({
+                    type: 'silent-reload-prompt',
+                    bgm: bgmCopy.name });
                 }
               });
             }
@@ -905,6 +979,7 @@ final class GameViewController: UIViewController,
             ? (Date.now() - __rmRecoveryStartedAt) : 0) +
           ' needsReplay=' + __rmAudioNeedsReplay);
         var manual = String(reason).indexOf('manual') === 0;
+        if (manual) __rmHardResetTried = false;
         if (manual && __rmRecoveryActive) {
           // Manual recovery forcibly resets a possibly wedged
           // state machine instead of queueing behind it.
@@ -1020,6 +1095,7 @@ final class GameViewController: UIViewController,
           resumeAudio('visibilitychange');
         } else {
           __rmWasHidden = true;
+          __rmHardResetTried = false;
           __rmAudioNeedsReplay = true;
           __rmDiagLog('audio: page hidden, states=' +
             __rmCollectContexts().map(function(c) {
@@ -1095,10 +1171,12 @@ final class GameViewController: UIViewController,
                   : mb <= 4096 ? 6000000
                   : mb <= 6144 ? 8000000 : 10000000;
         if (__rmImageFileCount >= 10000) {
-          // 6M still got jetsam-killed at a map change on
-          // device (v1.13, low-res on); sequence frames are
-          // large, so cap hard for image-heavy games.
-          limit = Math.min(limit, 3000000);
+          // 6M (v1.13) and 3M (v1.14-v1.16) still got
+          // jetsam-killed on device, low-res on; sequence
+          // frames are large, so cap harder still. Gentle
+          // truncate only -- no downsampling/queue (v1.15
+          // tiling regression).
+          limit = Math.min(limit, 1500000);
         }
         return limit;
       }
@@ -1366,9 +1444,80 @@ final class GameViewController: UIViewController,
           }
         } catch (e) {}
       }, 10000);
+      // Preload-plugin guard: sequence-heavy games often ship
+      // a preload plugin that reserves hundreds of pictures at
+      // boot, blowing the memory peak before play starts.
+      // Identify it by counting reserveBitmap calls from
+      // Scene_Boot on; beyond a boot budget, skip the actual
+      // reservation (return an empty bitmap) -- the scene
+      // loads the picture normally when it really needs it.
+      // This is NOT the v1.15 load queue/downsampling: normal
+      // scene image loading is untouched.
+      var __rmReserveCount = 0, __rmReserveSkipped = 0;
+      var __rmReserveWindowStart = Date.now();
+      function __rmInstallPreloadGuard() {
+        try {
+          var sb = window.Scene_Boot;
+          if (sb && sb.prototype &&
+              typeof sb.prototype.create === 'function' &&
+              !sb.prototype.create.__rmWrapped) {
+            var origBoot = sb.prototype.create;
+            var wrappedBoot = function() {
+              __rmDiagLog('memory: Scene_Boot.create ' +
+                '(preload watch started)');
+              var r = origBoot.apply(this, arguments);
+              setTimeout(function() {
+                __rmDiagLog('memory: preload reserve count=' +
+                  __rmReserveCount + ' skipped=' +
+                  __rmReserveSkipped + ' (5s after boot)');
+              }, 5000);
+              return r;
+            };
+            wrappedBoot.__rmWrapped = true;
+            sb.prototype.create = wrappedBoot;
+            __rmDiagLog('memory: hooked Scene_Boot.create');
+          }
+        } catch (e) {}
+        try {
+          var im = window.ImageManager;
+          if (im && typeof im.reserveBitmap === 'function' &&
+              !im.reserveBitmap.__rmWrapped) {
+            var origReserve = im.reserveBitmap;
+            var wrappedReserve = function() {
+              __rmReserveCount++;
+              var inBootWindow =
+                Date.now() - __rmReserveWindowStart < 60000;
+              if (__rmImageFileCount >= 10000 && inBootWindow &&
+                  __rmReserveCount > 60) {
+                __rmReserveSkipped++;
+                if (__rmReserveSkipped === 1 ||
+                    __rmReserveSkipped % 100 === 0) {
+                  __rmDiagLog('memory: preload reserve ' +
+                    'throttled count=' + __rmReserveCount +
+                    ' skipped=' + __rmReserveSkipped, 'warn');
+                }
+                try {
+                  if (typeof im.loadEmptyBitmap === 'function') {
+                    return im.loadEmptyBitmap();
+                  }
+                } catch (e) {}
+                // No empty-bitmap factory: fall through to the
+                // real reserve rather than returning undefined
+                // into plugin code.
+              }
+              return origReserve.apply(this, arguments);
+            };
+            wrappedReserve.__rmWrapped = true;
+            im.reserveBitmap = wrappedReserve;
+            __rmDiagLog('memory: hooked ' +
+              'ImageManager.reserveBitmap (preload count/throttle)');
+          }
+        } catch (e) {}
+      }
       setInterval(function() {
         __rmInstallMemoryGuard();
         __rmInstallSceneMemoryHooks();
+        __rmInstallPreloadGuard();
       }, 1000);
 
       // ---- Engine error capture + plugin compat shims ----
@@ -1545,60 +1694,96 @@ final class GameViewController: UIViewController,
       // swallowing synthetic events cannot eat the press. State
       // stays true from keydown until keyup, so long-pressing a
       // direction keeps walking. Every injection is logged.
-      window.__rmKey = function(type, key, code, keyCode, name) {
+      // v1.17: v1.16 sent Enter+Z+Space for confirm; each
+      // _onKeyDown overwrote _latestButton (log: keydown
+      // latest=ok, keyup latest=z) and the title scene never
+      // acted. Send ONE key per action now (confirm=Enter 13,
+      // cancel/menu=Escape 27), hold it at least ~50ms (2+
+      // frames, so isTriggered is seen even on a fast tap),
+      // keep _latestButton until after the next frame, and
+      // double-insure confirm with a TouchInput centre tap.
+      var __rmKeyDownAt = {};
+      var __rmKeyUpTimers = {};
+      function __rmTouchCentre(down) {
+        try {
+          var ti = window.TouchInput;
+          var cx = Math.round(((window.Graphics &&
+            Graphics.width) || window.innerWidth || 816) / 2);
+          var cy = Math.round(((window.Graphics &&
+            Graphics.height) || window.innerHeight || 624) / 2);
+          if (ti) {
+            ti._x = cx; ti._y = cy;
+            if (down) {
+              ti._triggered = true;
+              ti._pressedTime = Date.now();
+              if (typeof ti._onTriggerDown === 'function') {
+                ti._onTriggerDown(cx, cy);
+                return 'touch-centre _onTriggerDown ' +
+                  cx + ',' + cy;
+              }
+              if (typeof ti._onTouchStart === 'function') {
+                ti._onTouchStart({ touches: [{
+                  pageX: cx, pageY: cy, clientX: cx,
+                  clientY: cy }], preventDefault: function() {} });
+                return 'touch-centre _onTouchStart ' +
+                  cx + ',' + cy;
+              }
+              return 'touch-centre state-only ' + cx + ',' + cy;
+            }
+            if (typeof ti._onTriggerUp === 'function') {
+              ti._onTriggerUp(cx, cy);
+              return 'touch-centre _onTriggerUp ' + cx + ',' + cy;
+            }
+            if (typeof ti._onTouchEnd === 'function') {
+              ti._onTouchEnd({ changedTouches: [{
+                pageX: cx, pageY: cy, clientX: cx,
+                clientY: cy }], preventDefault: function() {} });
+              return 'touch-centre _onTouchEnd ' + cx + ',' + cy;
+            }
+            return 'touch-centre up state-only ' + cx + ',' + cy;
+          }
+        } catch (e) {
+          return 'touch-centre FAIL ' + e;
+        }
+        return 'touch-centre no-TouchInput';
+      }
+      function __rmKeyInject(type, key, code, keyCode, name) {
         var down = (type === 'keydown');
-        // Confirm/cancel had no log lines on device while arrows
-        // worked (2026-12-30 v1.13): send every key the engine
-        // maps to that action (MV keyMapper: ok=Enter/Z/Space,
-        // cancel=X/Esc, menu=Esc, shift=Shift) and write every
-        // matching Input state, so one plugin remap cannot eat it.
-        var variants = {
-          ok: [['Enter', 'Enter', 13], ['z', 'KeyZ', 90],
-               [' ', 'Space', 32]],
-          cancel: [['x', 'KeyX', 88], ['Escape', 'Escape', 27]],
-          escape: [['Escape', 'Escape', 27]],
-          menu: [['Escape', 'Escape', 27]],
-          shift: [['Shift', 'ShiftLeft', 16]]
+        // One key per action; no variant fan-out.
+        var single = {
+          ok: ['Enter', 'Enter', 13],
+          cancel: ['Escape', 'Escape', 27],
+          escape: ['Escape', 'Escape', 27],
+          menu: ['Escape', 'Escape', 27],
+          shift: ['Shift', 'ShiftLeft', 16]
         };
         var states = {
-          ok: ['ok', 'z'], cancel: ['cancel', 'escape', 'menu'],
+          ok: ['ok'], cancel: ['cancel', 'escape'],
           escape: ['escape', 'menu'], menu: ['menu', 'escape'],
           shift: ['shift']
         };
-        var keys = variants[name] || [[key, code, keyCode]];
-        var codes = [];
-        keys.forEach(function(k) {
-          codes.push(k[2]);
-          try {
-            var e = new KeyboardEvent(type, { key: k[0], code: k[1],
-                                              bubbles: true,
-                                              cancelable: true,
-                                              repeat: false });
-            Object.defineProperty(e, 'keyCode',
-              { get: function() { return k[2]; } });
-            Object.defineProperty(e, 'which',
-              { get: function() { return k[2]; } });
-            document.dispatchEvent(e);
-            window.dispatchEvent(e);
-          } catch (err) {
-            __rmDiagLog('virtual key dispatch FAIL ' + err, 'error');
-          }
-        });
+        var k = single[name] || [key, code, keyCode];
+        try {
+          var e = new KeyboardEvent(type, { key: k[0], code: k[1],
+                                            bubbles: true,
+                                            cancelable: true,
+                                            repeat: false });
+          Object.defineProperty(e, 'keyCode',
+            { get: function() { return k[2]; } });
+          Object.defineProperty(e, 'which',
+            { get: function() { return k[2]; } });
+          document.dispatchEvent(e);
+          window.dispatchEvent(e);
+        } catch (err) {
+          __rmDiagLog('virtual key dispatch FAIL ' + err, 'error');
+        }
         var inputState = 'no-Input';
+        var latest = (name === 'menu' || name === 'escape' ||
+                      name === 'cancel') ? 'escape' : name;
         try {
           if (window.Input && name) {
-            // v1.15 root cause: directions worked (isPressed
-            // reads _currentState) but confirm/cancel/menu did
-            // not -- isTriggered/isRepeated key off
-            // _latestButton + _pressedTime, which only
-            // Input._onKeyDown sets. Writing _currentState
-            // alone never triggers. So call the engine handler
-            // directly with a synthetic event object (plugins
-            // may ignore untrusted dispatched events), then set
-            // the fields explicitly as belt and braces.
-            var primary = keys[0];
-            var ev = { keyCode: primary[2], which: primary[2],
-                       key: primary[0], code: primary[1],
+            var ev = { keyCode: k[2], which: k[2],
+                       key: k[0], code: k[1],
                        preventDefault: function() {},
                        stopPropagation: function() {} };
             if (down && typeof Input._onKeyDown === 'function') {
@@ -1618,16 +1803,30 @@ final class GameViewController: UIViewController,
                 Input._currentState[n] = down;
               });
             }
-            // MV escape-compat: 'escape' satisfies isTriggered
-            // for both 'cancel' and 'menu'.
-            var latest = (name === 'menu' || name === 'escape')
-              ? 'escape' : name;
             if (down) {
               Input._latestButton = latest;
               Input._pressedTime = Date.now();
-            } else if (Input._latestButton === latest ||
-                       Input._latestButton === name) {
-              Input._latestButton = null;
+            } else {
+              // Keep _latestButton past the next frame: the
+              // scene polls isTriggered once per frame and a
+              // same-tick keyup erased it before any poll.
+              Input._latestButton = latest;
+              var clearLatest = function() {
+                if (window.Input &&
+                    Input._latestButton === latest &&
+                    !__rmKeyDownAt[name]) {
+                  Input._latestButton = null;
+                  __rmDiagLog('virtual key latest cleared ' +
+                    name + ' (after frame)');
+                }
+              };
+              if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(function() {
+                  setTimeout(clearLatest, 20);
+                });
+              } else {
+                setTimeout(clearLatest, 40);
+              }
             }
             inputState = 'Input.' + name + '=' + down +
               ' latest=' + Input._latestButton;
@@ -1635,9 +1834,45 @@ final class GameViewController: UIViewController,
         } catch (err2) {
           inputState = 'Input FAIL ' + err2;
         }
+        var touchNote = '';
+        if (name === 'ok') {
+          touchNote = ' ' + __rmTouchCentre(down);
+        }
         __rmDiagLog('virtual key ' + type + ' ' + (name || key) +
-                    ' keyCodes=' + codes.join(',') + ' ' + inputState);
-        return 'key ' + type + ' ' + (name || key) + ' ' + inputState;
+                    ' keyCodes=' + k[2] + ' ' + inputState +
+                    touchNote);
+        return 'key ' + type + ' ' + (name || key) + ' ' +
+          inputState + touchNote;
+      }
+      window.__rmKey = function(type, key, code, keyCode, name) {
+        var triggerKey = (name === 'ok' || name === 'cancel' ||
+                          name === 'escape' || name === 'menu');
+        if (type === 'keydown') {
+          if (__rmKeyUpTimers[name]) {
+            clearTimeout(__rmKeyUpTimers[name]);
+            __rmKeyUpTimers[name] = null;
+          }
+          __rmKeyDownAt[name] = Date.now();
+          return __rmKeyInject(type, key, code, keyCode, name);
+        }
+        // keyup: trigger keys stay down at least 50ms so the
+        // scene gets 2+ frames to see isTriggered, even when
+        // the native button tap was near-instant.
+        var heldMs = __rmKeyDownAt[name]
+          ? Date.now() - __rmKeyDownAt[name] : 999;
+        __rmKeyDownAt[name] = null;
+        if (triggerKey && heldMs < 50) {
+          var wait = 50 - heldMs;
+          __rmDiagLog('virtual key keyup ' + name +
+            ' deferred ' + wait + 'ms (held ' + heldMs +
+            'ms, min 50ms)');
+          __rmKeyUpTimers[name] = setTimeout(function() {
+            __rmKeyUpTimers[name] = null;
+            __rmKeyInject('keyup', key, code, keyCode, name);
+          }, wait);
+          return 'key keyup ' + name + ' deferred ' + wait + 'ms';
+        }
+        return __rmKeyInject(type, key, code, keyCode, name);
       };
       // FPS overlay: pure-JS corner label, rAF-counted, updated every
       // 500ms. pointer-events none so it never eats game touches.
@@ -1706,7 +1941,10 @@ final class GameViewController: UIViewController,
       function diagEscape(t) {
         return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
       }
+      window.__rmDiagIsOn = function() { return diagOn; };
       window.__rmRenderDiag = function() {
+        // Default off: zero DOM work per log line (the log
+        // core also checks __rmDiagIsOn before calling).
         if (!diagOn || !diagDiv) return;
         var log = window.__rmDiagLog || [];
         var lines = log.slice(-15).map(function(e) {
@@ -2459,6 +2697,36 @@ final class GameViewController: UIViewController,
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
         if message.name == "rmAudio" {
+            if let payload = message.body as? [String: Any],
+               let type = payload["type"] as? String {
+                let bgm = payload["bgm"] as? String ?? "?"
+                switch type {
+                case "hard-reset":
+                    recordNativeDiagnostic(
+                        "audio hard-reset requested bgm=\(bgm)")
+                    let result =
+                        AppDelegate.hardResetAudioSession()
+                    recordNativeDiagnostic(
+                        "audio hard-reset done \(result)")
+                    let volume = AVAudioSession.sharedInstance()
+                        .outputVolume
+                    if volume < 0.2 {
+                        recordNativeDiagnostic(
+                            "audio hard-reset: system volume " +
+                            "low (\(volume)); user should " +
+                            "raise volume")
+                    }
+                case "silent-reload-prompt":
+                    recordNativeDiagnostic(
+                        "audio silent after hard reset + " +
+                        "fallback bgm=\(bgm); prompting reload")
+                    promptReloadForSilentAudio()
+                default:
+                    recordNativeDiagnostic(
+                        "audio bridge unknown type=\(type)")
+                }
+                return
+            }
             AppDelegate.activatePlaybackAudioSession()
             return
         }
@@ -2494,6 +2762,52 @@ final class GameViewController: UIViewController,
                     message: "完整日志已复制到剪贴板，粘贴发给 Muse 即可。")
     }
 
+    /// JS measured output peak=0 even after a native session
+    /// hard reset and a direct-to-destination fallback player:
+    /// the destination route itself is dead and only a page
+    /// reload rebuilds it. Prompt (never auto-reload: unsaved
+    /// progress would be lost without consent); reload returns
+    /// to the title screen, saves survive in the save bridge.
+    private func promptReloadForSilentAudio() {
+        guard view.window != nil,
+              presentedViewController == nil else {
+            recordNativeDiagnostic(
+                "silent-reload prompt skipped (alert busy)")
+            return
+        }
+        let volume = Int(AVAudioSession.sharedInstance()
+            .outputVolume * 100)
+        let alert = UIAlertController(
+            title: "声音仍未恢复",
+            message: "已重置音频通道仍无声（当前系统音量约 " +
+                "\(volume)%）。重载游戏通常可恢复声音，" +
+                "存档保留，但会回到标题画面，未存档进度丢失。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(
+            title: "继续游戏", style: .cancel) { [weak self] _ in
+            self?.recordNativeDiagnostic(
+                "silent-reload prompt: user chose continue")
+        })
+        alert.addAction(UIAlertAction(
+            title: "重载游戏", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.recordNativeDiagnostic(
+                "silent-reload prompt: user chose reload")
+            self.webView.evaluateJavaScript(
+                "window.__rmSaveFlush && window.__rmSaveFlush();",
+                completionHandler: nil)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.3) { [weak self] in
+                self?.saveStore?.flush()
+                self?.refreshUserScripts()
+                self?.webView.load(URLRequest(
+                    url: GameSchemeHandler.startURL,
+                    cachePolicy: .reloadIgnoringLocalCacheData))
+            }
+        })
+        present(alert, animated: true)
+    }
+
     private func simpleAlert(title: String, message: String) {
         let alert = UIAlertController(title: title, message: message,
                                       preferredStyle: .alert)
@@ -2503,16 +2817,55 @@ final class GameViewController: UIViewController,
 
     // MARK: - Virtual keys
 
+    private var virtualKeyDownAt: [String: Date] = [:]
+
     private func buildVirtualKeys() {
         virtualKeysView = VirtualKeysView(frame: view.bounds)
         virtualKeysView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         virtualKeysView.isHidden = true
         virtualKeysView.keyHandler = {
             [weak self] type, key, code, keyCode, name in
+            // Rapid taps: hold trigger keys >=50ms before the
+            // keyup injection so the scene polls isTriggered
+            // for 2+ frames (JS defers too; belt and braces).
+            if type == "keydown" {
+                self?.virtualKeyDownAt[name] = Date()
+            } else if type == "keyup",
+                      ["ok", "cancel", "escape", "menu"]
+                        .contains(name),
+                      let downAt = self?.virtualKeyDownAt[name] {
+                let held = Date().timeIntervalSince(downAt)
+                self?.virtualKeyDownAt[name] = nil
+                if held < 0.05 {
+                    let wait = 0.05 - held
+                    self?.recordNativeDiagnostic(
+                        "virtual key keyup \(name) native " +
+                        "deferred \(Int(wait * 1000))ms")
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + wait) { [weak self] in
+                        self?.injectVirtualKey(
+                            type: type, key: key, code: code,
+                            keyCode: keyCode, name: name)
+                    }
+                    return
+                }
+            }
+            self?.injectVirtualKey(type: type, key: key,
+                                   code: code, keyCode: keyCode,
+                                   name: name)
+        }
+        view.addSubview(virtualKeysView)
+        view.bringSubviewToFront(virtualKeysView)
+        view.bringSubviewToFront(menuButton)
+    }
+
+    private func injectVirtualKey(type: String, key: String,
+                                  code: String, keyCode: Int,
+                                  name: String) {
             let js = "(window.__rmKey ? window.__rmKey(" +
                 "'\(type)','\(key)','\(code)',\(keyCode),'\(name)') " +
                 ": 'missing __rmKey');"
-            self?.webView.evaluateJavaScript(js) {
+        webView.evaluateJavaScript(js) {
                 [weak self] result, error in
                 if let error = error {
                     self?.recordNativeDiagnostic(
@@ -2528,10 +2881,6 @@ final class GameViewController: UIViewController,
                         "result=\(String(describing: result))")
                 }
             }
-        }
-        view.addSubview(virtualKeysView)
-        view.bringSubviewToFront(virtualKeysView)
-        view.bringSubviewToFront(menuButton)
     }
 
     // MARK: - WKNavigationDelegate
@@ -2669,8 +3018,8 @@ final class VirtualKeysView: UIView {
         let down = makeButton(KeySpec(title: "↓", key: "ArrowDown", code: "ArrowDown", keyCode: 40, name: "down"))
         let left = makeButton(KeySpec(title: "←", key: "ArrowLeft", code: "ArrowLeft", keyCode: 37, name: "left"))
         let right = makeButton(KeySpec(title: "→", key: "ArrowRight", code: "ArrowRight", keyCode: 39, name: "right"))
-        let confirm = makeButton(KeySpec(title: "确定", key: "z", code: "KeyZ", keyCode: 90, name: "ok"))
-        let cancel = makeButton(KeySpec(title: "取消", key: "x", code: "KeyX", keyCode: 88, name: "cancel"))
+        let confirm = makeButton(KeySpec(title: "确定", key: "Enter", code: "Enter", keyCode: 13, name: "ok"))
+        let cancel = makeButton(KeySpec(title: "取消", key: "Escape", code: "Escape", keyCode: 27, name: "cancel"))
         let menu = makeButton(KeySpec(title: "菜单", key: "Escape", code: "Escape", keyCode: 27, name: "escape"))
         let shift = makeButton(KeySpec(title: "冲刺", key: "Shift", code: "ShiftLeft", keyCode: 16, name: "shift"))
 

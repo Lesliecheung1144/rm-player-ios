@@ -96,6 +96,41 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// and "plays" but nothing is audible (suspected cause of the
     /// silent-game report on 2026-12-30). .playback ignores the
     /// silent switch, like a normal game/video app.
+    /// Hard reset for a dead JS destination route (device
+    /// v1.16: context running, fallback source direct to
+    /// destination, output peak=0, still inaudible). Cycling
+    /// deactivate -> ambient -> deactivate -> playback ->
+    /// activate forces iOS to rebuild the output route that a
+    /// plain setActive(true) re-assert does not. Returns a
+    /// step-by-step log line for diagnostics.
+    static func hardResetAudioSession() -> String {
+        let session = AVAudioSession.sharedInstance()
+        var steps: [String] = []
+        func step(_ label: String, _ body: () throws -> Void) {
+            do { try body(); steps.append(label + "=ok") }
+            catch { steps.append(label + "=FAIL:" +
+                                 error.localizedDescription) }
+        }
+        step("deactivate") {
+            try session.setActive(
+                false, options: .notifyOthersOnDeactivation)
+        }
+        step("ambient") {
+            try session.setCategory(.ambient, mode: .default)
+        }
+        step("activate-ambient") { try session.setActive(true) }
+        step("deactivate2") {
+            try session.setActive(
+                false, options: .notifyOthersOnDeactivation)
+        }
+        step("playback") {
+            try session.setCategory(.playback, mode: .default)
+        }
+        step("activate-playback") { try session.setActive(true) }
+        return steps.joined(separator: " ") + " route=" +
+            audioRouteDescription()
+    }
+
     @discardableResult
     static func activatePlaybackAudioSession() -> Bool {
         let session = AVAudioSession.sharedInstance()

@@ -56,7 +56,8 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
         msg: String(msg).slice(0, 1000)
       });
       if (window.__rmDiagLog.length > 400) window.__rmDiagLog.shift();
-      if (window.__rmRenderDiag) window.__rmRenderDiag();
+      if (window.__rmRenderDiag && window.__rmDiagIsOn &&
+          window.__rmDiagIsOn()) window.__rmRenderDiag();
     } catch (e) {}
   };
   window.__rmDiagExport = function() {

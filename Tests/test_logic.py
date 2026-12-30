@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.16 build 17 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.16;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 17;") == 2)
+    check("version 1.17 build 18 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.17;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 18;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -402,10 +402,10 @@ def main():
           and "audioRouteDescription" in swift
           and "currentRoute" in app_delegate
           and "route=" in swift)
-    check("memory: img count learned + 3M cap + scene hooks",
+    check("memory: img count learned + 1.5M cap + scene hooks",
           "img file count learned" in swift
           and "__rmSetImageFileCount" in swift
-          and "3000000" in swift
+          and "1500000" in swift
           and "loadMapData" in swift
           and "__rmClearAudioCaches" in swift
           and "Scene_Map" in swift)
@@ -419,6 +419,29 @@ def main():
           and "output peak=" in swift
           and "__rmStartFallbackBgm" in swift
           and "fallback BGM playing" in swift)
+    check("virtual keys v1.17: single key + hold + touch centre",
+          "touch-centre" in swift and "__rmTouchCentre" in swift
+          and "deferred" in swift and "min 50ms" in swift
+          and "latest cleared" in swift
+          and 'keyCode: 13, name: "ok"' in swift
+          and 'keyCode: 27, name: "cancel"' in swift
+          and "virtualKeyDownAt" in swift)
+    check("audio v1.17: native hard reset + reload prompt",
+          "hardResetAudioSession" in app_delegate
+          and "notifyOthersOnDeactivation" in app_delegate
+          and ".ambient" in app_delegate
+          and "hard-reset" in swift
+          and "silent-reload-prompt" in swift
+          and "promptReloadForSilentAudio" in swift
+          and "声音仍未恢复" in swift)
+    check("memory v1.17: preload guard + diag render gated",
+          "Scene_Boot" in swift and "reserveBitmap" in swift
+          and "reserve throttled" in swift or "throttled count=" in swift
+          and "__rmDiagIsOn" in swift
+          and "__rmDiagIsOn" in open(
+              os.path.join(os.path.dirname(swift_path),
+                           "VorbisAudioJS.swift"),
+              encoding="utf-8").read())
     check("memory: queue+downsample REMOVED (v1.15 tiling regression), heap kept",
           "__rmInstallImageQueue" not in swift
           and "__rmDownsampleBitmap" not in swift
@@ -519,22 +542,31 @@ function run(fps, lowRes, withGraphics) {
   out.keyUpAck = global.__rmKey('keyup', 'ArrowUp', 'ArrowUp', 38, 'up');
   out.arrowDispatched = global.__dispatched.slice();
   global.__dispatched = [];
-  out.okAck = global.__rmKey('keydown', 'z', 'KeyZ', 90, 'ok');
-  out.okStates = [global.Input._currentState.ok, global.Input._currentState.z];
+  global.TouchInput = { _x: 0, _y: 0, _triggered: false,
+    _pressedTime: 0, calls: [],
+    _onTriggerDown(x, y) { this.calls.push(['down', x, y]); },
+    _onTriggerUp(x, y) { this.calls.push(['up', x, y]); } };
+  out.okAck = global.__rmKey('keydown', 'Enter', 'Enter', 13, 'ok');
+  out.okStates = [global.Input._currentState.ok,
+                  !!global.Input._currentState.z];
+  out.touchCallsAfterDown = global.TouchInput.calls.slice();
   out.okTriggered = global.Input.isTriggered('ok');
   out.okLatest = global.Input._latestButton;
   out.okPressedTime = global.Input._pressedTime > 0;
   out.okCodes = global.__dispatched.filter(d => d[0] === 'doc').map(d => d[2]);
-  global.__rmKey('keyup', 'z', 'KeyZ', 90, 'ok');
+  out.okKeyUpAck = global.__rmKey('keyup', 'Enter', 'Enter', 13, 'ok');
   out.okAfterUp = global.Input._currentState.ok;
+  out.okLatestAfterKeyupCall = global.Input._latestButton;
   global.__dispatched = [];
-  global.__rmKey('keydown', 'x', 'KeyX', 88, 'cancel');
+  global.__rmKey('keydown', 'Escape', 'Escape', 27, 'cancel');
   out.cancelStates = [global.Input._currentState.cancel,
                       global.Input._currentState.escape,
-                      global.Input._currentState.menu];
+                      !!global.Input._currentState.menu];
   out.cancelCodes = global.__dispatched.filter(d => d[0] === 'doc').map(d => d[2]);
   out.cancelTriggered = global.Input.isTriggered('cancel');
-  global.__rmKey('keyup', 'x', 'KeyX', 88, 'cancel');
+  out.cancelKeyUpAck = global.__rmKey(
+    'keyup', 'Escape', 'Escape', 27, 'cancel');
+  out.cancelLatest = global.Input._latestButton;
   out.inputUpAfter = global.Input._currentState.up;
   out.dispatched = global.__dispatched;
   out.fpsAck = global.__rmSetFps(true);
@@ -573,7 +605,11 @@ function run(fps, lowRes, withGraphics) {
 }
 const rOn = run(true, true, true);
 const rOff = run(false, false, false);
-Promise.resolve(rOn.fallbackPromise).then(() => {
+Promise.resolve(rOn.fallbackPromise)
+  .then(() => new Promise(r => setTimeout(r, 120)))
+  .then(() => {
+  rOn.okAfterUpLater = global.Input._currentState.ok;
+  rOn.okLatestLater = global.Input._latestButton;
   delete rOn.fallbackPromise; delete rOff.fallbackPromise;
   console.log(JSON.stringify({ lowResOn: rOn, lowResOff: rOff }));
 });
@@ -608,13 +644,21 @@ Promise.resolve(rOn.fallbackPromise).then(() => {
             check("virtual key writes Input state, held until keyup",
                   on["inputUpHeld"] is True and on["inputUpAfter"] is False
                   and "Input.up=true" in on["keyDownAck"])
-            check("confirm key sends Enter+Z+Space and sets ok/z",
-                  on["okCodes"] == [13, 90, 32]
-                  and on["okStates"] == [True, True]
-                  and on["okAfterUp"] is False)
-            check("cancel key sends X+Esc and sets cancel/escape/menu",
-                  on["cancelCodes"] == [88, 27]
-                  and on["cancelStates"] == [True, True, True])
+            check("confirm key sends ONLY Enter, sets ok (no z)",
+                  on["okCodes"] == [13]
+                  and on["okStates"] == [True, False])
+            check("cancel key sends ONLY Escape, latest=escape",
+                  on["cancelCodes"] == [27]
+                  and on["cancelStates"] == [True, True, False]
+                  and on["cancelLatest"] == "escape")
+            check("rapid keyup deferred >=50ms, latest kept",
+                  "deferred" in on["okKeyUpAck"]
+                  and on["okAfterUp"] is True
+                  and on["okLatestAfterKeyupCall"] == "ok"
+                  and on["okAfterUpLater"] is False)
+            check("confirm also taps TouchInput centre",
+                  on["touchCallsAfterDown"] == [["down", 408, 312]]
+                  and "touch-centre" in on["okAck"])
             check("virtual key dispatched to document and window",
                   ["doc", "keydown", 38] in on["arrowDispatched"]
                   and ["win", "keydown", 38] in on["arrowDispatched"]
@@ -1153,7 +1197,7 @@ eval(bootstrap);
                   and "StorageManager.save FAIL Error: quota boom" in msgs
                   and "direct save ok key=RPG File1" in msgs)
             check("memory guard caps image cache + pixi GC (huge img)",
-                  r["imageCacheLimit"] == 3000000
+                  r["imageCacheLimit"] == 1500000
                   and r["pixiGcIdle"] == 10
                   and r["textureGcIdle"] == 10
                   and "memory guard:" in msgs
