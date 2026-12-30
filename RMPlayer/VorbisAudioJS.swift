@@ -53,7 +53,7 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
     try {
       window.__rmDiagLog.push({
         t: performance.now() / 1000, level: level || 'info',
-        msg: String(msg).slice(0, 300)
+        msg: String(msg).slice(0, 600)
       });
       if (window.__rmDiagLog.length > 200) window.__rmDiagLog.shift();
       if (window.__rmRenderDiag) window.__rmRenderDiag();
@@ -80,19 +80,34 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
         return;
       }
       var stack = '';
+      var errMsg = e.message || '';
       try {
-        if (e.error && e.error.stack) {
-          stack = ' | ' + String(e.error.stack).split('\n')[1] || '';
+        if (e.error) {
+          // e.message is sometimes empty/generic; the Error object
+          // carries the real first line (lost in the 2026-12-30
+          // replay-gallery crash log).
+          if (!errMsg && e.error.message) errMsg = e.error.message;
+          if (e.error.stack) {
+            stack = ' | ' + String(e.error.stack).split('\n')
+              .slice(0, 3).join(' | ');
+          }
         }
       } catch (err) {}
-      window.__rmDiag('onerror: ' + (e.message || 'unknown') + ' @ ' +
+      window.__rmDiag('onerror: ' + (errMsg || 'unknown') + ' @ ' +
         String(e.filename || '').split('/').pop() + ':' +
         (e.lineno || 0) + ':' + (e.colno || 0) + stack, 'error');
     }, true);
     window.addEventListener('unhandledrejection', function(e) {
       var r = e && e.reason;
+      var rStack = '';
+      try {
+        if (r && r.stack) {
+          rStack = ' | ' + String(r.stack).split('\n')
+            .slice(0, 3).join(' | ');
+        }
+      } catch (err) {}
       window.__rmDiag('unhandledrejection: ' +
-        String(r && r.message || r), 'error');
+        String(r && r.message || r) + rStack, 'error');
     });
     ['error', 'warn'].forEach(function(level) {
       var orig = console[level];
@@ -101,7 +116,15 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
         try {
           window.__rmDiag('console.' + level + ': ' +
             Array.prototype.map.call(arguments, function(a) {
-              return a instanceof Error ? a.message : String(a);
+              if (a instanceof Error) {
+                var head = (a.name || 'Error') + ': ' + (a.message || '');
+                if (a.stack) {
+                  head += ' | ' + String(a.stack).split('\n')
+                    .slice(0, 3).join(' | ');
+                }
+                return head;
+              }
+              return String(a);
             }).join(' '), level === 'error' ? 'error' : 'warn');
         } catch (e) {}
         return orig.apply(console, arguments);

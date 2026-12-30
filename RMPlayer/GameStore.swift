@@ -38,6 +38,15 @@ final class GameStore {
         UserDefaults.standard.string(forKey: displayNameKey)
     }
 
+    /// Stable per-game identity seed for the native save store:
+    /// picked folder path + game-root relative path. Different games
+    /// get isolated save stores even though they share one web origin.
+    var identitySeed: String? {
+        guard let picked = pickedFolderURL else { return nil }
+        let rel = UserDefaults.standard.string(forKey: relativeRootKey) ?? ""
+        return picked.path + "|" + rel
+    }
+
     // MARK: - Save / restore
 
     func save(pickedFolder: URL, gameRootRelativePath: String) {

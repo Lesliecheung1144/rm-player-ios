@@ -28,8 +28,11 @@
 
 ## 说明与已知限制
 
-- 存档保存在壳的 WebKit 数据里（localStorage / IndexedDB），换游戏文件夹不会自动清；
-  「清除存档数据」会清掉壳里所有游戏的存档，操作前有确认弹窗。
+- 存档走大容量存档桥：localStorage 被接管为按游戏隔离的原生文件存储
+  （WKWebView 自带 localStorage 配额只有几 MB，大存档/全局存档会爆）；
+  旧版 localStorage 存档首次启动自动迁移、不丢进度。IndexedDB 仍在
+  WebKit 数据里。「清除存档数据」会清掉所有游戏的原生存档 + WebKit 数据，
+  操作前有确认弹窗。
 - 游戏文件必须已完整下载到手机本地（iCloud 里带云朵图标的先点下载），
   否则自动查找可能找不到或读文件失败。
 - `movies/` 里的 webm 视频在 iOS 上可能播不了，mp4（H.264）才稳。

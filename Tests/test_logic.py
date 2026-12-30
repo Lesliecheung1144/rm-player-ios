@@ -258,9 +258,11 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.4 build 5 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.4;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 5;") == 2)
+    check("version 1.5 build 6 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.5;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 6;") == 2)
+    check("SaveBridge registered in project (4 refs)",
+          pbx.count("SaveBridge.swift") >= 4)
     app_delegate = open(os.path.join(os.path.dirname(swift_path),
                                      "AppDelegate.swift"),
                         encoding="utf-8").read()
@@ -591,7 +593,7 @@ eval(bootstrap);
     lineno: 42, colno: 7, error: new Error('boom'), target: window }));
   (winListeners['error'] || []).forEach(f => f({ target: { tagName: 'IMG', src: 'rmgame://game/img/pic.png' } }));
   (winListeners['unhandledrejection'] || []).forEach(f => f({ reason: new Error('rej') }));
-  console.error('console boom'); console.warn('console careful');
+  console.error(new Error('console boom')); console.warn('console careful');
   const xhr = new XMLHttpRequest(); xhr.open('GET', 'rmgame://game/audio/bgm/missing.m4a'); xhr.send();
   const xhr2 = new XMLHttpRequest(); xhr2.open('GET', 'rmgame://game/data/Map001.json'); xhr2.send();
   await fetch('rmgame://game/img/gone.png');
@@ -639,8 +641,9 @@ eval(bootstrap);
                   "onerror: boom @ main.js:42:7" in msgs)
             check("resource error captured", "resource FAIL <img> img/pic.png" in msgs)
             check("unhandledrejection captured", "unhandledrejection: rej" in msgs)
-            check("console.error/warn forwarded",
-                  "console.error: console boom" in msgs
+            check("console.error Error object: message + stack kept",
+                  any("console.error: Error: console boom" in m_
+                      and "at " in m_ for m_ in r["msgs"])
                   and "console.warn: console careful" in msgs)
             check("XHR 404 audio recorded", "XHR 404" in msgs and "missing.m4a" in msgs)
             check("XHR 200 non-audio not logged", "Map001.json" not in msgs)
@@ -666,6 +669,144 @@ eval(bootstrap);
             check("export assembles timestamped lines",
                   "[1.2s][error] onerror: boom" in r["exportText"]
                   and "[info]" in r["exportText"])
+
+    # --- Save bridge localStorage shim under node ---
+    save_swift = open(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "RMPlayer",
+        "SaveBridge.swift"), encoding="utf-8").read()
+    sm = re.search(r'enum SaveBridgeJS \{\s*static let script = #"""(.*?)"""#',
+                   save_swift, re.S)
+    check("save bridge JS embedded", sm is not None)
+    check("save store native: atomic write + clear-all + identity hash",
+          ".atomic" in save_swift and "clearAllStores" in save_swift
+          and "SHA256" in save_swift and "maxPreloadBytes" in save_swift)
+    if sm:
+        import subprocess, tempfile
+        harness = r"""
+const fs = require('fs');
+const shim = fs.readFileSync(process.argv[2], 'utf8');
+function makeReal(initial) {
+  const store = Object.assign({}, initial);
+  return {
+    get length() { return Object.keys(store).length; },
+    key(i) { const k = Object.keys(store); return i < k.length ? k[i] : null; },
+    getItem(k) { return k in store ? store[k] : null; },
+    setItem(k, v) { store[k] = String(v); },
+    removeItem(k) { delete store[k]; },
+    clear() { Object.keys(store).forEach(k => delete store[k]); },
+    _store: store,
+  };
+}
+function run(meta, preload, realInit) {
+  const sent = [];
+  global.window = globalThis;
+  global.__rmDiagLog = [];
+  global.__rmDiag = (msg, level) => global.__rmDiagLog.push({msg, level: level || 'info'});
+  global.__rmSaveMeta = meta;
+  global.__rmSavePreload = preload;
+  const real = makeReal(realInit);
+  Object.defineProperty(globalThis, 'localStorage',
+    { value: real, configurable: true, writable: true });
+  global.webkit = { messageHandlers: { rmSave: {
+    postMessage(m) { sent.push(JSON.parse(JSON.stringify(m))); } } } };
+  const listeners = {};
+  global.addEventListener = (t, f) => { (listeners[t] = listeners[t] || []).push(f); };
+  global.document = { addEventListener() {}, visibilityState: 'visible' };
+  delete global.__rmSaveFlush;
+  eval(shim);
+  return { sent, real, listeners };
+}
+const out = {};
+// 1) migration: native wins, missing real keys imported, marker queued
+let r = run({migrated: false, keys: 1, bytes: 10},
+            {'RPG File1': 'native-save'},
+            {'RPG File1': 'old-save', 'RPG Global': 'global-data'});
+out.migNativeWins = localStorage.getItem('RPG File1');
+out.migImported = localStorage.getItem('RPG Global');
+out.migSent = r.sent;
+out.migDiag = global.__rmDiagLog.map(e => e.msg);
+// 2) sync semantics + write merging + proxy property access
+localStorage.setItem('RPG File2', 'v1');
+localStorage.setItem('RPG File2', 'v2-final');
+localStorage['RPG Config'] = 'cfg';
+out.syncGet = localStorage.getItem('RPG File2');
+out.proxyGet = localStorage['RPG Config'];
+out.len = localStorage.length;
+out.key0 = typeof localStorage.key(0);
+out.missing = localStorage.getItem('nope');
+const before = r.sent.length;
+global.__rmSaveFlush();
+out.mergeBatch = r.sent.slice(before);
+localStorage.removeItem('RPG File2');
+global.__rmSaveFlush();
+out.removeBatch = r.sent[r.sent.length - 1];
+out.afterRemove = localStorage.getItem('RPG File2');
+// 3) large value chunking
+const big = 'x'.repeat(1500000);
+localStorage.setItem('RPG File9', big);
+global.__rmSaveFlush();
+const chunks = r.sent.filter(m => m.op === 'chunk');
+out.chunkCount = chunks.length;
+out.chunkRejoined = chunks.sort((a,b) => a.index - b.index)
+  .map(c => c.data).join('').length;
+// 4) already-migrated: real localStorage ignored (no resurrection)
+r = run({migrated: true, keys: 0, bytes: 0}, {},
+        {'RPG File1': 'zombie-save'});
+out.noResurrect = localStorage.getItem('RPG File1');
+out.noMigSent = r.sent.length;
+// 5) clear
+localStorage.setItem('a', '1'); global.__rmSaveFlush();
+localStorage.clear();
+out.clearLen = localStorage.length;
+out.clearSent = r.sent[r.sent.length - 1];
+console.log(JSON.stringify(out));
+"""
+        with tempfile.TemporaryDirectory() as td:
+            scr = os.path.join(td, "save.js"); har = os.path.join(td, "h.js")
+            open(scr, "w", encoding="utf-8").write(sm.group(1))
+            open(har, "w", encoding="utf-8").write(harness)
+            proc = subprocess.run(["node", har, scr],
+                                  capture_output=True, text=True, timeout=60)
+        check("save bridge harness runs", proc.returncode == 0)
+        if proc.returncode != 0:
+            print(proc.stderr[-2000:])
+        else:
+            r = json.loads(proc.stdout.strip().splitlines()[-1])
+            check("migration: native wins on conflict",
+                  r["migNativeWins"] == "native-save")
+            check("migration: missing real keys imported",
+                  r["migImported"] == "global-data")
+            mig_entries = {}
+            for m_ in r["migSent"]:
+                if m_.get("op") == "batch":
+                    mig_entries.update(m_["entries"])
+            check("migration: imported + marker posted to native",
+                  mig_entries.get("RPG Global") == "global-data"
+                  and mig_entries.get("__rm_migrated_v1") == "1"
+                  and "RPG File1" not in mig_entries)
+            check("migration logged",
+                  any("migrated 1 localStorage keys" in m_
+                      for m_ in r["migDiag"]))
+            check("shim sync get/set + proxy property access",
+                  r["syncGet"] == "v2-final" and r["proxyGet"] == "cfg"
+                  and r["missing"] is None and r["key0"] == "string")
+            merged = {}
+            for m_ in r["mergeBatch"]:
+                if m_.get("op") == "batch":
+                    merged.update(m_["entries"])
+            check("write merging: latest value only, one batch",
+                  merged.get("RPG File2") == "v2-final"
+                  and merged.get("RPG Config") == "cfg")
+            check("removeItem posts null + sync removal",
+                  r["removeBatch"].get("entries", {}).get("RPG File2") is None
+                  and r["afterRemove"] is None)
+            check("large value chunked + reassembles",
+                  r["chunkCount"] == 3 and r["chunkRejoined"] == 1500000)
+            check("migrated marker prevents resurrection",
+                  r["noResurrect"] is None and r["noMigSent"] == 0)
+            check("clear empties shim + posts clear op",
+                  r["clearLen"] == 0 and r["clearSent"].get("op") == "clear")
+
 
     print(f"\n{len(fails)} failures" if fails else "\nALL PASS")
     return 1 if fails else 0

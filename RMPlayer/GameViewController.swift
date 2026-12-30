@@ -16,6 +16,7 @@ final class GameViewController: UIViewController,
     private var activity: UIActivityIndicatorView!
     private var lastCandidate: GameCandidate?
     private var lastPickedFolder: URL?
+    private var saveStore: SaveStore?
 
     private var virtualKeysEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "virtualKeysEnabled") }
@@ -47,6 +48,9 @@ final class GameViewController: UIViewController,
         super.viewDidLoad()
         view.backgroundColor = .black
         buildWebView()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appWillResignActive),
+            name: UIApplication.willResignActiveNotification, object: nil)
         buildImportView()
         buildMenuButton()
         buildVirtualKeys()
@@ -73,6 +77,9 @@ final class GameViewController: UIViewController,
         // (WKWebView clipboard access is unreliable; native pasteboard
         // always works).
         config.userContentController.add(self, name: "rmCopyLog")
+        // JS -> native bridge for large-capacity saves (localStorage
+        // shim backed by per-game native files; see SaveBridge.swift).
+        config.userContentController.add(self, name: "rmSave")
 
         webView = WKWebView(frame: view.bounds, configuration: config)
         refreshUserScripts()
@@ -99,6 +106,20 @@ final class GameViewController: UIViewController,
             WKUserScript(source: VorbisAudioJS.script,
                          injectionTime: .atDocumentStart,
                          forMainFrameOnly: true))
+        // Save bridge: preload this game's KV, then install the
+        // localStorage shim, all before game scripts run.
+        if let store = saveStore {
+            for source in store.preloadScripts() {
+                controller.addUserScript(
+                    WKUserScript(source: source,
+                                 injectionTime: .atDocumentStart,
+                                 forMainFrameOnly: true))
+            }
+            controller.addUserScript(
+                WKUserScript(source: SaveBridgeJS.script,
+                             injectionTime: .atDocumentStart,
+                             forMainFrameOnly: true))
+        }
         controller.addUserScript(
             WKUserScript(source: Self.bootstrapJS(fps: fpsEnabled,
                                                   lowRes: lowResEnabled,
@@ -376,6 +397,8 @@ final class GameViewController: UIViewController,
     }
 
     private func startGame(root: URL) {
+        saveStore = SaveStore(
+            identitySeed: GameStore.shared.identitySeed ?? root.path)
         schemeHandler.rootURL = root
         importView.isHidden = true
         webView.isHidden = false
@@ -711,14 +734,24 @@ final class GameViewController: UIViewController,
     private func confirmClearSaves() {
         let alert = UIAlertController(
             title: "清除存档数据？",
-            message: "会删掉这个壳里所有游戏的存档（localStorage / IndexedDB），无法恢复。游戏文件本身不受影响。",
+            message: "会删掉这个壳里所有游戏的存档（原生大容量存档 + localStorage / IndexedDB），无法恢复。游戏文件本身不受影响。",
             preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "清除", style: .destructive) { [weak self] _ in
+            guard let self = self else { return }
+            self.saveStore?.clearAll()
+            SaveStore.clearAllStores()
+            // Rebuild preload scripts from the now-empty store so the
+            // reload cannot resurrect cleared saves.
+            if let root = self.schemeHandler.rootURL {
+                self.saveStore = SaveStore(
+                    identitySeed: GameStore.shared.identitySeed ?? root.path)
+            }
+            self.refreshUserScripts()
             WKWebsiteDataStore.default().removeData(
                 ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
                 modifiedSince: .distantPast) {
-                self?.webView.reload()
+                self.webView.reload()
             }
         })
         present(alert, animated: true)
@@ -734,8 +767,22 @@ final class GameViewController: UIViewController,
             completionHandler: nil)
     }
 
+    @objc private func appWillResignActive() {
+        // Flush pending JS save writes, then force native to disk.
+        webView?.evaluateJavaScript(
+            "window.__rmSaveFlush && window.__rmSaveFlush();",
+            completionHandler: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.saveStore?.flush()
+        }
+    }
+
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        if message.name == "rmSave" {
+            saveStore?.handle(message: message.body)
+            return
+        }
         guard message.name == "rmCopyLog" else { return }
         let log = message.body as? String ?? ""
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
