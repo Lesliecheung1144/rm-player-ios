@@ -77,8 +77,7 @@ AUDIO_FALLBACK = {
     "oga": ["ogg", "m4a", "mp3", "wav"], "opus": ["ogg", "m4a", "mp3"],
     "mp3": ["ogg", "m4a", "wav"], "wav": ["ogg", "m4a", "mp3"],
     "aac": ["m4a", "ogg", "mp3"], "ogg_": ["m4a_"], "m4a_": ["ogg_"],
-    "rpgmvo": ["rpgmvm", "ogg", "m4a"], "rpgmvm": ["rpgmvo", "m4a", "ogg"],
-    "rpgmvp": ["png_", "png"], "png_": ["rpgmvp", "png"],
+    "rpgmvo": ["rpgmvm"], "rpgmvm": ["rpgmvo"],
 }
 def audio_fallback(parts, root):
     last = parts[-1]
@@ -259,9 +258,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.2 build 3 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.2;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 3;") == 2)
+    check("version 1.3 build 4 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.3;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 4;") == 2)
     app_delegate = open(os.path.join(os.path.dirname(swift_path),
                                      "AppDelegate.swift"),
                         encoding="utf-8").read()

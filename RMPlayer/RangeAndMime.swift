@@ -68,11 +68,12 @@ enum RangeAndMime {
         // .rpgmvo (encrypted ogg) -- observed in the wild 2026-12-30.
         case "ogg_": return ["m4a_"]
         case "m4a_": return ["ogg_"]
-        case "rpgmvo": return ["rpgmvm", "ogg", "m4a"]
-        case "rpgmvm": return ["rpgmvo", "m4a", "ogg"]
-        // Encrypted image variants, same idea.
-        case "rpgmvp": return ["png_", "png"]
-        case "png_": return ["rpgmvp", "png"]
+        case "rpgmvo": return ["rpgmvm"]
+        case "rpgmvm": return ["rpgmvo"]
+        // NOTE: no image fallback. Serving a plain .png for a
+        // .rpgmvp request makes decryption plugins throw
+        // "Header is wrong" and breaks startup (observed 2026-12-30);
+        // a clean 404 lets the engine/plugin use its own fallback.
         default: return []
         }
     }
