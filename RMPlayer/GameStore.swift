@@ -1,0 +1,286 @@
+import Foundation
+
+/// One possible game root found under the folder the user picked.
+struct GameCandidate {
+    var rootURL: URL          // directory that contains index.html
+    var relativePath: String  // relative to the picked folder ("" = itself)
+    var engine: String        // "MZ" / "MV" / "未知"
+    var coreScripts: [String] // script file names referenced by index.html
+    var subdirCounts: [String: Int] // js/data/img/audio/movies -> file count (-1 = missing)
+    var score: Int
+}
+
+struct FolderEntryInfo {
+    var name: String
+    var isDirectory: Bool
+    var itemCount: Int   // immediate children for directories, -1 unknown
+    var sizeBytes: Int64 // files only; -1 unknown
+}
+
+/// Persists the user-picked folder as a security-scoped bookmark so the
+/// (possibly multi-GB) game data is read in place, never copied.
+final class GameStore {
+    static let shared = GameStore()
+
+    private let bookmarkKey = "gameFolderBookmark"
+    private let relativeRootKey = "gameRootRelativePath"
+    private let displayNameKey = "gameFolderDisplayName"
+
+    /// The picked folder URL while access is being held.
+    private(set) var pickedFolderURL: URL?
+    private var isAccessing = false
+
+    var hasSavedGame: Bool {
+        UserDefaults.standard.data(forKey: bookmarkKey) != nil
+    }
+
+    var savedDisplayName: String? {
+        UserDefaults.standard.string(forKey: displayNameKey)
+    }
+
+    // MARK: - Save / restore
+
+    func save(pickedFolder: URL, gameRootRelativePath: String) {
+        do {
+            let data = try pickedFolder.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil)
+            let defaults = UserDefaults.standard
+            defaults.set(data, forKey: bookmarkKey)
+            defaults.set(gameRootRelativePath, forKey: relativeRootKey)
+            defaults.set(pickedFolder.lastPathComponent, forKey: displayNameKey)
+        } catch {
+            NSLog("RMPlayer: bookmark save failed: \(error)")
+        }
+    }
+
+    func clearSavedGame() {
+        stopAccessing()
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: bookmarkKey)
+        defaults.removeObject(forKey: relativeRootKey)
+        defaults.removeObject(forKey: displayNameKey)
+    }
+
+    /// Resolves the bookmark and starts security-scoped access.
+    /// Returns the game root URL (picked folder + saved relative path).
+    func restoreGameRoot() -> URL? {
+        guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else { return nil }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data,
+                                 options: [],
+                                 relativeTo: nil,
+                                 bookmarkDataIsStale: &stale) else {
+            return nil
+        }
+        if stale {
+            // Refresh the bookmark while we still can.
+            if let fresh = try? url.bookmarkData(options: [],
+                                                 includingResourceValuesForKeys: nil,
+                                                 relativeTo: nil) {
+                UserDefaults.standard.set(fresh, forKey: bookmarkKey)
+            }
+        }
+        beginAccessing(url)
+        let rel = UserDefaults.standard.string(forKey: relativeRootKey) ?? ""
+        if rel.isEmpty { return url }
+        return url.appendingPathComponent(rel, isDirectory: true)
+    }
+
+    func beginAccessing(_ url: URL) {
+        if pickedFolderURL == url && isAccessing { return }
+        stopAccessing()
+        pickedFolderURL = url
+        isAccessing = url.startAccessingSecurityScopedResource()
+    }
+
+    func stopAccessing() {
+        if let url = pickedFolderURL, isAccessing {
+            url.stopAccessingSecurityScopedResource()
+        }
+        pickedFolderURL = nil
+        isAccessing = false
+    }
+
+    // MARK: - Discovery
+
+    /// Recursively searches the picked folder for RPG Maker game roots.
+    /// The user only picks the outermost folder (e.g. "PC"); we find
+    /// www/index.html or any index.html with js/data/img siblings.
+    /// Runs synchronously: call from a background queue.
+    func discoverCandidates(in picked: URL) -> [GameCandidate] {
+        let fm = FileManager.default
+        var candidates: [GameCandidate] = []
+        var seenRoots = Set<String>()
+
+        func consider(_ dir: URL, relativePath: String) {
+            let key = dir.standardizedFileURL.path
+            if seenRoots.contains(key) { return }
+            let indexURL = dir.appendingPathComponent("index.html")
+            guard fm.fileExists(atPath: indexURL.path) else { return }
+            seenRoots.insert(key)
+            if let candidate = makeCandidate(root: dir, relativePath: relativePath) {
+                candidates.append(candidate)
+            }
+        }
+
+        // Fast paths first: the folder itself and a direct www child.
+        consider(picked, relativePath: "")
+        let www = picked.appendingPathComponent("www", isDirectory: true)
+        if isDirectory(www) { consider(www, relativePath: "www") }
+        let wwwUpper = picked.appendingPathComponent("WWW", isDirectory: true)
+        if isDirectory(wwwUpper) { consider(wwwUpper, relativePath: "WWW") }
+        if candidates.count == 1 && candidates[0].score >= 80 {
+            return candidates
+        }
+
+        // Breadth-first search, depth-limited and pruned so a multi-GB
+        // asset tree does not turn into a full disk walk.
+        let pruneNames: Set<String> = [
+            "img", "audio", "movies", "data", "js", "css", "fonts",
+            "effects", "save", "locales", "swiftshader", "dictionaries",
+            "node_modules", ".git", "__macosx"
+        ]
+        var queue: [(url: URL, rel: String, depth: Int)] = [(picked, "", 0)]
+        var visitedDirs = 0
+        while !queue.isEmpty && visitedDirs < 3000 {
+            let (dir, rel, depth) = queue.removeFirst()
+            visitedDirs += 1
+            if depth > 0 { consider(dir, relativePath: rel) }
+            guard depth < 4 else { continue }
+            guard let children = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]) else { continue }
+            for child in children {
+                guard isDirectory(child) else { continue }
+                let name = child.lastPathComponent
+                if pruneNames.contains(name.lowercased()) && name.lowercased() != "www" {
+                    continue
+                }
+                let childRel = rel.isEmpty ? name : rel + "/" + name
+                queue.append((child, childRel, depth + 1))
+            }
+        }
+
+        return candidates.sorted { $0.score > $1.score }
+    }
+
+    private func makeCandidate(root: URL, relativePath: String) -> GameCandidate? {
+        let fm = FileManager.default
+        var counts: [String: Int] = [:]
+        var present = 0
+        for name in ["js", "data", "img", "audio", "movies"] {
+            let dir = root.appendingPathComponent(name, isDirectory: true)
+            if isDirectory(dir) {
+                counts[name] = countFiles(in: dir, cap: 20000)
+                if name == "js" || name == "data" || name == "img" { present += 1 }
+            } else {
+                counts[name] = -1
+            }
+        }
+        // An index.html with none of the RPG Maker sibling folders is
+        // almost certainly not a game root (e.g. credits.html folders).
+        guard present > 0 else { return nil }
+
+        let scripts = referencedScripts(in: root.appendingPathComponent("index.html"))
+        var engine = "未知"
+        if scripts.contains(where: { $0.contains("rmmz_") }) { engine = "MZ" }
+        else if scripts.contains(where: { $0.contains("rpg_") }) { engine = "MV" }
+
+        var score = present * 20
+        if root.lastPathComponent.lowercased() == "www" { score += 40 }
+        if engine != "未知" { score += 20 }
+        let depth = relativePath.isEmpty ? 0 : relativePath.split(separator: "/").count
+        score -= depth * 5
+        _ = fm
+        return GameCandidate(rootURL: root,
+                             relativePath: relativePath,
+                             engine: engine,
+                             coreScripts: scripts,
+                             subdirCounts: counts,
+                             score: score)
+    }
+
+    /// Script file names referenced by index.html (src="...js").
+    func referencedScripts(in indexURL: URL) -> [String] {
+        guard let data = try? Data(contentsOf: indexURL),
+              let html = String(data: data, encoding: .utf8) else { return [] }
+        var names: [String] = []
+        let pattern = "src\\s*=\\s*[\"']([^\"']+\\.js)[\"']"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return []
+        }
+        let range = NSRange(html.startIndex..., in: html)
+        for match in regex.matches(in: html, range: range) {
+            if let r = Range(match.range(at: 1), in: html) {
+                let name = (String(html[r]) as NSString).lastPathComponent
+                if !names.contains(name) { names.append(name) }
+            }
+        }
+        return names
+    }
+
+    // MARK: - Diagnostics helpers
+
+    /// First-level listing of a folder, for the "not found" diagnostic page.
+    func firstLevelListing(of folder: URL) -> [FolderEntryInfo] {
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+            options: []) else { return [] }
+        return children
+            .sorted { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
+            .map { child in
+                if isDirectory(child) {
+                    let count = (try? fm.contentsOfDirectory(atPath: child.path).count) ?? -1
+                    return FolderEntryInfo(name: child.lastPathComponent,
+                                           isDirectory: true,
+                                           itemCount: count,
+                                           sizeBytes: -1)
+                }
+                let size = (try? child.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+                    .map(Int64.init) ?? -1
+                return FolderEntryInfo(name: child.lastPathComponent,
+                                       isDirectory: false,
+                                       itemCount: -1,
+                                       sizeBytes: size)
+            }
+    }
+
+    func countFiles(in dir: URL, cap: Int) -> Int {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]) else { return 0 }
+        var count = 0
+        for case let url as URL in enumerator {
+            if !isDirectory(url) {
+                count += 1
+                if count >= cap { break }
+            }
+        }
+        return count
+    }
+
+    func isDirectory(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            && isDir.boolValue
+    }
+
+    static func humanSize(_ bytes: Int64) -> String {
+        if bytes < 0 { return "?" }
+        let units = ["B", "KB", "MB", "GB"]
+        var value = Double(bytes)
+        var unit = 0
+        while value >= 1024 && unit < units.count - 1 {
+            value /= 1024
+            unit += 1
+        }
+        return unit == 0 ? "\(bytes) B" : String(format: "%.1f %@", value, units[unit])
+    }
+}

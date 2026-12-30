@@ -1,0 +1,199 @@
+import Foundation
+import WebKit
+
+/// Serves game files from the user-picked folder over rmgame:// so that
+/// XHR/fetch of data/*.json, wasm loading and media Range requests all
+/// behave like a real web origin (file:// would block XHR).
+final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
+    static let scheme = "rmgame"
+    static let startURL = URL(string: "rmgame://game/index.html")!
+
+    /// Current game root; set before loading, may change when the user
+    /// picks a different game.
+    var rootURL: URL?
+
+    private let ioQueue = DispatchQueue(label: "rmplayer.scheme.io",
+                                        qos: .userInitiated,
+                                        attributes: .concurrent)
+    private var cancelled = Set<ObjectIdentifier>()
+    private let lock = NSLock()
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url,
+              let root = rootURL else {
+            fail(urlSchemeTask, code: 404)
+            return
+        }
+        let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range")
+        ioQueue.async { [weak self] in
+            self?.serve(task: urlSchemeTask, url: url, root: root, rangeHeader: rangeHeader)
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        lock.lock()
+        cancelled.insert(ObjectIdentifier(urlSchemeTask as AnyObject))
+        lock.unlock()
+    }
+
+    private func isCancelled(_ task: WKURLSchemeTask) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled.contains(ObjectIdentifier(task as AnyObject))
+    }
+
+    private func finish(_ task: WKURLSchemeTask) {
+        lock.lock()
+        cancelled.remove(ObjectIdentifier(task as AnyObject))
+        lock.unlock()
+    }
+
+    // MARK: - Serving
+
+    private func serve(task: WKURLSchemeTask, url: URL, root: URL, rangeHeader: String?) {
+        // url.path is percent-decoded by Foundation.
+        guard let components = RangeAndMime.safeComponents(fromURLPath: url.path) else {
+            fail(task, code: 403)
+            return
+        }
+        var parts = components.isEmpty ? ["index.html"] : components
+        guard var fileURL = resolve(parts: parts, under: root) else {
+            fail(task, code: 404)
+            return
+        }
+        if GameStore.shared.isDirectory(fileURL) {
+            parts.append("index.html")
+            guard let indexURL = resolve(parts: parts, under: root) else {
+                fail(task, code: 404)
+                return
+            }
+            fileURL = indexURL
+        }
+        // Final traversal guard on the standardized path.
+        let rootPath = root.standardizedFileURL.path
+        let filePath = fileURL.standardizedFileURL.path
+        guard RangeAndMime.isPath(filePath, insideRoot: rootPath) else {
+            fail(task, code: 403)
+            return
+        }
+
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: filePath),
+              let size = (attrs[.size] as? NSNumber)?.int64Value else {
+            fail(task, code: 404)
+            return
+        }
+
+        let mime = RangeAndMime.mimeType(forPathExtension: fileURL.pathExtension)
+        var status = 200
+        var headers: [String: String] = [
+            "Content-Type": mime,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store"
+        ]
+        var offset: Int64 = 0
+        var length: Int64 = size
+
+        switch RangeAndMime.parseRange(header: rangeHeader, fileSize: size) {
+        case .full:
+            headers["Content-Length"] = "\(size)"
+        case .partial(let range):
+            status = 206
+            offset = range.start
+            length = range.length
+            headers["Content-Length"] = "\(range.length)"
+            headers["Content-Range"] = "bytes \(range.start)-\(range.end)/\(size)"
+        case .unsatisfiable:
+            headers["Content-Range"] = "bytes */\(size)"
+            headers["Content-Length"] = "0"
+            respond(task: task, url: url, status: 416, headers: headers, body: nil)
+            return
+        }
+
+        guard let response = HTTPURLResponse(url: url,
+                                             statusCode: status,
+                                             httpVersion: "HTTP/1.1",
+                                             headerFields: headers) else {
+            fail(task, code: 500)
+            return
+        }
+        DispatchQueue.main.async {
+            if !self.isCancelled(task) { task.didReceive(response) }
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            fail(task, code: 404)
+            return
+        }
+        defer { try? handle.close() }
+        if offset > 0 { try? handle.seek(toOffset: UInt64(offset)) }
+
+        var remaining = length
+        let chunkSize = 256 * 1024
+        while remaining > 0 {
+            if isCancelled(task) { finish(task); return }
+            let toRead = Int(min(Int64(chunkSize), remaining))
+            let data = handle.readData(ofLength: toRead)
+            if data.isEmpty { break }
+            remaining -= Int64(data.count)
+            DispatchQueue.main.sync {
+                if !self.isCancelled(task) { task.didReceive(data) }
+            }
+        }
+        DispatchQueue.main.async {
+            if !self.isCancelled(task) { task.didFinish() }
+            self.finish(task)
+        }
+    }
+
+    /// Resolves path components under root, falling back to a
+    /// case-insensitive match per component (games authored on Windows
+    /// often reference Img/ while the folder is img/, etc.).
+    private func resolve(parts: [String], under root: URL) -> URL? {
+        let fm = FileManager.default
+        var current = root
+        for part in parts {
+            let exact = current.appendingPathComponent(part)
+            if fm.fileExists(atPath: exact.path) {
+                current = exact
+                continue
+            }
+            guard let children = try? fm.contentsOfDirectory(atPath: current.path),
+                  let match = children.first(where: {
+                      $0.lowercased() == part.lowercased()
+                  }) else {
+                return nil
+            }
+            current = current.appendingPathComponent(match)
+        }
+        return current
+    }
+
+    private func respond(task: WKURLSchemeTask, url: URL, status: Int,
+                         headers: [String: String], body: Data?) {
+        guard let response = HTTPURLResponse(url: url,
+                                             statusCode: status,
+                                             httpVersion: "HTTP/1.1",
+                                             headerFields: headers) else {
+            fail(task, code: 500)
+            return
+        }
+        DispatchQueue.main.async {
+            if !self.isCancelled(task) {
+                task.didReceive(response)
+                if let body = body { task.didReceive(body) }
+                task.didFinish()
+            }
+            self.finish(task)
+        }
+    }
+
+    private func fail(_ task: WKURLSchemeTask, code: Int) {
+        guard let url = task.request.url else { return }
+        let body = Data("RMPlayer: \(code)".utf8)
+        respond(task: task, url: url, status: code,
+                headers: ["Content-Type": "text/plain; charset=utf-8",
+                          "Content-Length": "\(body.count)"],
+                body: body)
+    }
+}

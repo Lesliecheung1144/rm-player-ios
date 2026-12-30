@@ -1,0 +1,685 @@
+import UIKit
+import WebKit
+import UniformTypeIdentifiers
+
+final class GameViewController: UIViewController,
+                                UIDocumentPickerDelegate,
+                                WKNavigationDelegate {
+
+    private let schemeHandler = GameSchemeHandler()
+    private var webView: WKWebView!
+    private var menuButton: UIButton!
+    private var virtualKeysView: VirtualKeysView!
+    private var importView: UIView!
+    private var statusLabel: UILabel!
+    private var activity: UIActivityIndicatorView!
+    private var lastCandidate: GameCandidate?
+    private var lastPickedFolder: URL?
+
+    private var virtualKeysEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "virtualKeysEnabled") }
+        set { UserDefaults.standard.set(newValue, forKey: "virtualKeysEnabled") }
+    }
+
+    private var fpsEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "fpsEnabled") }
+        set { UserDefaults.standard.set(newValue, forKey: "fpsEnabled") }
+    }
+
+    private var lowResEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "lowResEnabled") }
+        set { UserDefaults.standard.set(newValue, forKey: "lowResEnabled") }
+    }
+
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        .landscape
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        buildWebView()
+        buildImportView()
+        buildMenuButton()
+        buildVirtualKeys()
+
+        if let root = GameStore.shared.restoreGameRoot(),
+           FileManager.default.fileExists(
+               atPath: root.appendingPathComponent("index.html").path) {
+            startGame(root: root)
+        } else {
+            showImport(message: nil)
+        }
+    }
+
+    // MARK: - Web view
+
+    private func buildWebView() {
+        let config = WKWebViewConfiguration()
+        config.setURLSchemeHandler(schemeHandler, forURLScheme: GameSchemeHandler.scheme)
+        config.websiteDataStore = .default() // persistent saves (localStorage/IndexedDB)
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        webView = WKWebView(frame: view.bounds, configuration: config)
+        refreshUserScripts()
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.backgroundColor = .black
+        webView.isOpaque = true
+        webView.navigationDelegate = self
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
+        webView.scrollView.delaysContentTouches = false
+        view.addSubview(webView)
+    }
+
+    /// Rebuilds the document-start user script from current settings so
+    /// FPS / low-res defaults apply on the next page load.
+    private func refreshUserScripts() {
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        controller.addUserScript(
+            WKUserScript(source: Self.bootstrapJS(fps: fpsEnabled,
+                                                  lowRes: lowResEnabled),
+                         injectionTime: .atDocumentStart,
+                         forMainFrameOnly: true))
+    }
+
+    /// Injected before game scripts run: low-res DPR clamp, viewport/
+    /// scroll locks, audio unlock on first touch, MZ/MV focus patch,
+    /// virtual-key bridge, FPS overlay.
+    private static func bootstrapJS(fps: Bool, lowRes: Bool) -> String {
+        """
+    (function() {
+      var __rmFpsDefault = \(fps ? "true" : "false");
+      var __rmLowRes = \(lowRes ? "true" : "false");
+
+      // Low-res mode: clamp devicePixelRatio to 1 before any game
+      // script reads it, so canvas backing stores stay at logical
+      // resolution instead of 2x/3x. CSS layout and touch coordinates
+      // are in CSS pixels either way, so aspect and input are intact.
+      if (__rmLowRes) {
+        try {
+          Object.defineProperty(window, 'devicePixelRatio', {
+            get: function() { return 1; }, configurable: true
+          });
+        } catch (e) {}
+        // If the engine still created a >1x Pixi renderer, drop it to
+        // 1x and resize back to the logical size (MV: Graphics._renderer,
+        // MZ: Graphics._app.renderer). Guarded; no-op when already 1x.
+        var resTries = 0;
+        var resTimer = setInterval(function() {
+          resTries++;
+          try {
+            var r = (window.Graphics && Graphics._app && Graphics._app.renderer) ||
+                    (window.Graphics && Graphics._renderer) || null;
+            if (r && r.resolution > 1 && Graphics.width && Graphics.height) {
+              r.resolution = 1;
+              r.resize(Graphics.width, Graphics.height);
+              clearInterval(resTimer);
+            } else if (r) {
+              clearInterval(resTimer);
+            }
+          } catch (e) { clearInterval(resTimer); }
+          if (resTries > 200) clearInterval(resTimer);
+        }, 100);
+      }
+
+      try {
+        var meta = document.querySelector('meta[name=viewport]');
+        if (!meta) { meta = document.createElement('meta'); meta.name = 'viewport';
+                     (document.head || document.documentElement).appendChild(meta); }
+        meta.content = 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover';
+        var style = document.createElement('style');
+        style.textContent = 'html,body{margin:0;padding:0;overflow:hidden;background:#000;' +
+          '-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none;}';
+        (document.head || document.documentElement).appendChild(style);
+      } catch (e) {}
+      document.addEventListener('touchmove', function(e) { e.preventDefault(); },
+                                { passive: false });
+      document.addEventListener('gesturestart', function(e) { e.preventDefault(); });
+      document.addEventListener('contextmenu', function(e) { e.preventDefault(); });
+      document.addEventListener('dblclick', function(e) { e.preventDefault(); });
+
+      function unlockAudio() {
+        try {
+          if (window.WebAudio && WebAudio._context &&
+              WebAudio._context.state === 'suspended') {
+            WebAudio._context.resume();
+          }
+        } catch (e) {}
+      }
+      document.addEventListener('touchend', unlockAudio, true);
+      document.addEventListener('click', unlockAudio, true);
+
+      // MV/MZ pause when document.hasFocus() is false, which is the
+      // initial state inside WKWebView. Treat the game as always active;
+      // iOS suspends the whole app in the background anyway.
+      var tries = 0;
+      var timer = setInterval(function() {
+        tries++;
+        try {
+          if (window.SceneManager && SceneManager.isGameActive &&
+              !SceneManager.__rmPlayerPatched) {
+            SceneManager.isGameActive = function() { return true; };
+            SceneManager.__rmPlayerPatched = true;
+            clearInterval(timer);
+          }
+        } catch (e) {}
+        if (tries > 200) clearInterval(timer);
+      }, 100);
+
+      window.__rmKey = function(type, key, code, keyCode) {
+        var e = new KeyboardEvent(type, { key: key, code: code,
+                                          bubbles: true, cancelable: true });
+        Object.defineProperty(e, 'keyCode', { get: function() { return keyCode; } });
+        Object.defineProperty(e, 'which', { get: function() { return keyCode; } });
+        document.dispatchEvent(e);
+      };
+
+      // FPS overlay: pure-JS corner label, rAF-counted, updated every
+      // 500ms. pointer-events none so it never eats game touches.
+      var fpsDiv = null, fpsRaf = 0, fpsFrames = 0, fpsLast = 0;
+      window.__rmSetFps = function(on) {
+        if (on) {
+          if (fpsDiv) return;
+          fpsDiv = document.createElement('div');
+          fpsDiv.textContent = '-- FPS';
+          fpsDiv.style.cssText = 'position:fixed;left:8px;top:8px;' +
+            'z-index:2147483647;pointer-events:none;' +
+            'font:12px monospace;color:#7cfc00;' +
+            'background:rgba(0,0,0,0.45);padding:2px 6px;border-radius:4px;';
+          (document.body || document.documentElement).appendChild(fpsDiv);
+          fpsFrames = 0;
+          fpsLast = performance.now();
+          var loop = function(now) {
+            fpsFrames++;
+            if (now - fpsLast >= 500) {
+              var fps = Math.round(fpsFrames * 1000 / (now - fpsLast));
+              if (fpsDiv) fpsDiv.textContent = fps + ' FPS';
+              fpsFrames = 0;
+              fpsLast = now;
+            }
+            fpsRaf = requestAnimationFrame(loop);
+          };
+          fpsRaf = requestAnimationFrame(loop);
+        } else {
+          if (fpsRaf) cancelAnimationFrame(fpsRaf);
+          fpsRaf = 0;
+          if (fpsDiv && fpsDiv.parentNode) {
+            fpsDiv.parentNode.removeChild(fpsDiv);
+          }
+          fpsDiv = null;
+        }
+      };
+      if (__rmFpsDefault) {
+        if (document.body) { window.__rmSetFps(true); }
+        else {
+          document.addEventListener('DOMContentLoaded', function() {
+            window.__rmSetFps(true);
+          });
+        }
+      }
+    })();
+    """
+    }
+
+    private func startGame(root: URL) {
+        schemeHandler.rootURL = root
+        importView.isHidden = true
+        webView.isHidden = false
+        menuButton.isHidden = false
+        virtualKeysView.isHidden = !virtualKeysEnabled
+        refreshUserScripts()
+        webView.load(URLRequest(url: GameSchemeHandler.startURL))
+    }
+
+    // MARK: - Import / diagnostics UI
+
+    private func buildImportView() {
+        importView = UIView(frame: view.bounds)
+        importView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        importView.backgroundColor = UIColor(white: 0.08, alpha: 1)
+        view.addSubview(importView)
+
+        let title = UILabel()
+        title.text = "RM 播放器"
+        title.font = .boldSystemFont(ofSize: 28)
+        title.textColor = .white
+        title.textAlignment = .center
+        title.translatesAutoresizingMaskIntoConstraints = false
+        importView.addSubview(title)
+
+        let hint = UILabel()
+        hint.text = "选择游戏的最外层文件夹即可（例如 PC 文件夹），\n壳会自动查找 www / index.html，不用逐层点进去。\n游戏文件只在原位置读取，不会复制几 GB 数据。"
+        hint.font = .systemFont(ofSize: 15)
+        hint.textColor = UIColor(white: 0.85, alpha: 1)
+        hint.numberOfLines = 0
+        hint.textAlignment = .center
+        hint.translatesAutoresizingMaskIntoConstraints = false
+        importView.addSubview(hint)
+
+        let pick = UIButton(type: .system)
+        pick.setTitle("选择游戏文件夹", for: .normal)
+        pick.titleLabel?.font = .boldSystemFont(ofSize: 19)
+        pick.setTitleColor(.white, for: .normal)
+        pick.backgroundColor = UIColor(red: 0.15, green: 0.45, blue: 0.95, alpha: 1)
+        pick.layer.cornerRadius = 12
+        pick.contentEdgeInsets = UIEdgeInsets(top: 14, left: 32, bottom: 14, right: 32)
+        pick.addTarget(self, action: #selector(pickFolder), for: .touchUpInside)
+        pick.translatesAutoresizingMaskIntoConstraints = false
+        importView.addSubview(pick)
+
+        activity = UIActivityIndicatorView(style: .large)
+        activity.color = .white
+        activity.hidesWhenStopped = true
+        activity.translatesAutoresizingMaskIntoConstraints = false
+        importView.addSubview(activity)
+
+        statusLabel = UILabel()
+        statusLabel.font = .systemFont(ofSize: 13)
+        statusLabel.textColor = UIColor(white: 0.75, alpha: 1)
+        statusLabel.numberOfLines = 0
+        statusLabel.textAlignment = .center
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        importView.addSubview(statusLabel)
+
+        NSLayoutConstraint.activate([
+            title.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
+            title.topAnchor.constraint(equalTo: importView.safeAreaLayoutGuide.topAnchor, constant: 36),
+            hint.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
+            hint.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 18),
+            hint.leadingAnchor.constraint(greaterThanOrEqualTo: importView.safeAreaLayoutGuide.leadingAnchor, constant: 24),
+            hint.trailingAnchor.constraint(lessThanOrEqualTo: importView.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+            pick.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
+            pick.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 28),
+            activity.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
+            activity.topAnchor.constraint(equalTo: pick.bottomAnchor, constant: 20),
+            statusLabel.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
+            statusLabel.topAnchor.constraint(equalTo: activity.bottomAnchor, constant: 12),
+            statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: importView.safeAreaLayoutGuide.leadingAnchor, constant: 24),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: importView.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+            statusLabel.bottomAnchor.constraint(lessThanOrEqualTo: importView.safeAreaLayoutGuide.bottomAnchor, constant: -16)
+        ])
+    }
+
+    private func showImport(message: String?) {
+        webView.isHidden = true
+        menuButton.isHidden = true
+        virtualKeysView.isHidden = true
+        importView.isHidden = false
+        statusLabel.text = message
+    }
+
+    @objc private func pickFolder() {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.folder], asCopy: false)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController,
+                        didPickDocumentsAt urls: [URL]) {
+        guard let picked = urls.first else { return }
+        lastPickedFolder = picked
+        GameStore.shared.beginAccessing(picked)
+        showImport(message: "正在自动查找游戏根目录…")
+        activity.startAnimating()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let candidates = GameStore.shared.discoverCandidates(in: picked)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.activity.stopAnimating()
+                self.handle(candidates: candidates, picked: picked)
+            }
+        }
+    }
+
+    private func handle(candidates: [GameCandidate], picked: URL) {
+        if candidates.isEmpty {
+            showDiagnosticsNotFound(picked: picked)
+        } else if candidates.count == 1 {
+            confirm(candidate: candidates[0], picked: picked)
+        } else {
+            // Multiple plausible roots: let the user tap one.
+            let alert = UIAlertController(
+                title: "找到多个游戏目录",
+                message: "点选要玩的那个：",
+                preferredStyle: .alert)
+            for candidate in candidates.prefix(8) {
+                let label = candidate.relativePath.isEmpty
+                    ? "（所选文件夹本身）"
+                    : candidate.relativePath
+                alert.addAction(UIAlertAction(
+                    title: "\(label)  ·  \(candidate.engine)",
+                    style: .default) { [weak self] _ in
+                    self?.confirm(candidate: candidate, picked: picked)
+                })
+            }
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+            present(alert, animated: true)
+        }
+    }
+
+    private func confirm(candidate: GameCandidate, picked: URL) {
+        lastCandidate = candidate
+        GameStore.shared.save(pickedFolder: picked,
+                              gameRootRelativePath: candidate.relativePath)
+        UserDefaults.standard.set(
+            diagnosticsText(candidate: candidate, picked: picked),
+            forKey: "lastDiagnosticsText")
+        showDiagnostics(candidate: candidate, picked: picked, canStart: true)
+    }
+
+    private func diagnosticsText(candidate: GameCandidate, picked: URL) -> String {
+        var lines: [String] = []
+        lines.append("所选文件夹：\(picked.lastPathComponent)")
+        lines.append("游戏根目录：\(candidate.relativePath.isEmpty ? "（所选文件夹本身）" : candidate.relativePath)")
+        lines.append("引擎判断：\(candidate.engine)")
+        lines.append("index.html 引用脚本：\(candidate.coreScripts.isEmpty ? "无" : candidate.coreScripts.joined(separator: ", "))")
+        for name in ["js", "data", "img", "audio", "movies"] {
+            let count = candidate.subdirCounts[name] ?? -1
+            lines.append("\(name)/：\(count < 0 ? "不存在" : "\(count) 个文件\(count >= 20000 ? "（已达统计上限）" : "")")")
+        }
+        if (candidate.subdirCounts["movies"] ?? -1) > 0 {
+            lines.append("提示：movies 里的 webm 在 iOS 上可能播不了，mp4(H.264) 才稳。")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func showDiagnostics(candidate: GameCandidate, picked: URL, canStart: Bool) {
+        let alert = UIAlertController(
+            title: "已找到游戏目录",
+            message: diagnosticsText(candidate: candidate, picked: picked),
+            preferredStyle: .alert)
+        if canStart {
+            alert.addAction(UIAlertAction(title: "开始游戏", style: .default) { [weak self] _ in
+                self?.startGame(root: candidate.rootURL)
+            })
+        }
+        alert.addAction(UIAlertAction(title: "重新选择文件夹", style: .default) { [weak self] _ in
+            self?.pickFolder()
+        })
+        alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func showDiagnosticsNotFound(picked: URL) {
+        activity.startAnimating()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let listing = GameStore.shared.firstLevelListing(of: picked)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.activity.stopAnimating()
+                var lines = ["在「\(picked.lastPathComponent)」里没找到含 index.html 且带 js/data/img 的目录。",
+                             "可能原因：文件还没从 iCloud 下载完，或选错了文件夹。",
+                             "", "一级目录清单："]
+                for entry in listing.prefix(40) {
+                    if entry.isDirectory {
+                        lines.append("📁 \(entry.name)/（\(entry.itemCount) 项）")
+                    } else {
+                        lines.append("📄 \(entry.name)（\(GameStore.humanSize(entry.sizeBytes))）")
+                    }
+                }
+                if listing.count > 40 { lines.append("…还有 \(listing.count - 40) 项") }
+                let alert = UIAlertController(
+                    title: "没找到游戏目录",
+                    message: lines.joined(separator: "\n"),
+                    preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "重新选择文件夹", style: .default) { [weak self] _ in
+                    self?.pickFolder()
+                })
+                alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
+                self.present(alert, animated: true)
+                self.showImport(message: "没找到游戏目录，详情见弹窗（可截图）。")
+            }
+        }
+    }
+
+    // MARK: - Floating menu
+
+    private func buildMenuButton() {
+        menuButton = UIButton(type: .system)
+        menuButton.setTitle("☰", for: .normal)
+        menuButton.titleLabel?.font = .systemFont(ofSize: 17)
+        menuButton.setTitleColor(.white, for: .normal)
+        menuButton.backgroundColor = UIColor(white: 0, alpha: 0.35)
+        menuButton.layer.cornerRadius = 18
+        menuButton.frame = CGRect(x: 0, y: 0, width: 36, height: 36)
+        menuButton.addTarget(self, action: #selector(showMenu), for: .touchUpInside)
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(dragMenu(_:)))
+        menuButton.addGestureRecognizer(pan)
+        view.addSubview(menuButton)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if menuButton.frame.origin == .zero {
+            let safe = view.safeAreaInsets
+            menuButton.center = CGPoint(
+                x: view.bounds.width - safe.right - 30,
+                y: safe.top + 30)
+        }
+    }
+
+    @objc private func dragMenu(_ gesture: UIPanGestureRecognizer) {
+        let translation = gesture.translation(in: view)
+        menuButton.center = CGPoint(x: menuButton.center.x + translation.x,
+                                    y: menuButton.center.y + translation.y)
+        gesture.setTranslation(.zero, in: view)
+    }
+
+    @objc private func showMenu() {
+        let alert = UIAlertController(title: "RM 播放器", message: nil,
+                                      preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(
+            title: virtualKeysEnabled ? "关闭虚拟按键" : "开启虚拟按键",
+            style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.virtualKeysEnabled.toggle()
+            self.virtualKeysView.isHidden = !self.virtualKeysEnabled
+        })
+        alert.addAction(UIAlertAction(
+            title: fpsEnabled ? "关闭帧率显示" : "开启帧率显示",
+            style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.fpsEnabled.toggle()
+            let on = self.fpsEnabled ? "true" : "false"
+            self.webView.evaluateJavaScript(
+                "window.__rmSetFps && window.__rmSetFps(\(on));",
+                completionHandler: nil)
+        })
+        alert.addAction(UIAlertAction(
+            title: lowResEnabled ? "关闭低清模式" : "开启低清模式",
+            style: .default) { [weak self] _ in
+            self?.confirmToggleLowRes()
+        })
+        alert.addAction(UIAlertAction(title: "诊断信息", style: .default) { [weak self] _ in
+            guard let self = self,
+                  let candidate = self.lastCandidate,
+                  let picked = self.lastPickedFolder else {
+                let saved = UserDefaults.standard.string(forKey: "lastDiagnosticsText")
+                self?.simpleAlert(title: "诊断信息",
+                                  message: saved ?? "还没有导入过游戏。")
+                return
+            }
+            self.showDiagnostics(candidate: candidate, picked: picked, canStart: false)
+        })
+        alert.addAction(UIAlertAction(title: "更换游戏文件夹", style: .default) { [weak self] _ in
+            self?.pickFolder()
+        })
+        alert.addAction(UIAlertAction(title: "清除存档数据…", style: .destructive) { [weak self] _ in
+            self?.confirmClearSaves()
+        })
+        alert.addAction(UIAlertAction(title: "继续游戏", style: .cancel))
+        if let popover = alert.popoverPresentationController {
+            popover.sourceView = menuButton
+            popover.sourceRect = menuButton.bounds
+        }
+        present(alert, animated: true)
+    }
+
+    /// Low-res clamps devicePixelRatio at document start, so toggling
+    /// only takes effect after a reload. Warn about unsaved progress,
+    /// then reload immediately (chosen over a passive hint so the
+    /// setting never looks broken).
+    private func confirmToggleLowRes() {
+        let turningOn = !lowResEnabled
+        let alert = UIAlertController(
+            title: turningOn ? "开启低清模式？" : "关闭低清模式？",
+            message: "低清模式把渲染分辨率限制为 1 倍，动态场景掉帧时更流畅，画面会略糊。切换需要重新加载游戏，未存档的进度会丢失。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "重新加载", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.lowResEnabled = turningOn
+            self.refreshUserScripts()
+            self.webView.reload()
+        })
+        present(alert, animated: true)
+    }
+
+    private func confirmClearSaves() {
+        let alert = UIAlertController(
+            title: "清除存档数据？",
+            message: "会删掉这个壳里所有游戏的存档（localStorage / IndexedDB），无法恢复。游戏文件本身不受影响。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "清除", style: .destructive) { [weak self] _ in
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: .distantPast) {
+                self?.webView.reload()
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func simpleAlert(title: String, message: String) {
+        let alert = UIAlertController(title: title, message: message,
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
+    }
+
+    // MARK: - Virtual keys
+
+    private func buildVirtualKeys() {
+        virtualKeysView = VirtualKeysView(frame: view.bounds)
+        virtualKeysView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        virtualKeysView.isHidden = true
+        virtualKeysView.keyHandler = { [weak self] type, key, code, keyCode in
+            let js = "window.__rmKey && window.__rmKey('\(type)','\(key)','\(code)',\(keyCode));"
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+        view.addSubview(virtualKeysView)
+        view.bringSubviewToFront(menuButton)
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        // Keep everything inside the game origin; external links are dropped.
+        if let url = navigationAction.request.url,
+           url.scheme != GameSchemeHandler.scheme,
+           url.scheme != "about" {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+}
+
+// MARK: - Virtual keys overlay
+
+final class VirtualKeysView: UIView {
+    /// (type, key, code, keyCode)
+    var keyHandler: ((String, String, String, Int) -> Void)?
+
+    private struct KeySpec {
+        var title: String
+        var key: String
+        var code: String
+        var keyCode: Int
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = true
+        build()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Only the buttons receive touches; the rest passes through to the game.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return hit === self ? nil : hit
+    }
+
+    private func makeButton(_ spec: KeySpec) -> UIButton {
+        let button = UIButton(type: .custom)
+        button.setTitle(spec.title, for: .normal)
+        button.titleLabel?.font = .boldSystemFont(ofSize: 15)
+        button.setTitleColor(UIColor(white: 1, alpha: 0.9), for: .normal)
+        button.backgroundColor = UIColor(white: 0, alpha: 0.30)
+        button.layer.cornerRadius = 14
+        button.layer.borderWidth = 1
+        button.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: 58).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 58).isActive = true
+        let down = UIAction { [weak self] _ in
+            self?.keyHandler?("keydown", spec.key, spec.code, spec.keyCode)
+        }
+        let up = UIAction { [weak self] _ in
+            self?.keyHandler?("keyup", spec.key, spec.code, spec.keyCode)
+        }
+        button.addAction(down, for: .touchDown)
+        button.addAction(up, for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        return button
+    }
+
+    private func build() {
+        let up = makeButton(KeySpec(title: "↑", key: "ArrowUp", code: "ArrowUp", keyCode: 38))
+        let down = makeButton(KeySpec(title: "↓", key: "ArrowDown", code: "ArrowDown", keyCode: 40))
+        let left = makeButton(KeySpec(title: "←", key: "ArrowLeft", code: "ArrowLeft", keyCode: 37))
+        let right = makeButton(KeySpec(title: "→", key: "ArrowRight", code: "ArrowRight", keyCode: 39))
+        let confirm = makeButton(KeySpec(title: "确定", key: "z", code: "KeyZ", keyCode: 90))
+        let cancel = makeButton(KeySpec(title: "取消", key: "x", code: "KeyX", keyCode: 88))
+        let menu = makeButton(KeySpec(title: "菜单", key: "Escape", code: "Escape", keyCode: 27))
+        let shift = makeButton(KeySpec(title: "冲刺", key: "Shift", code: "ShiftLeft", keyCode: 16))
+
+        let dpadRow = UIStackView(arrangedSubviews: [left, down, right])
+        dpadRow.axis = .horizontal
+        dpadRow.spacing = 6
+        let dpad = UIStackView(arrangedSubviews: [up, dpadRow])
+        dpad.axis = .vertical
+        dpad.alignment = .center
+        dpad.spacing = 6
+        dpad.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(dpad)
+
+        let actions = UIStackView(arrangedSubviews: [menu, shift, cancel, confirm])
+        actions.axis = .horizontal
+        actions.spacing = 6
+        actions.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(actions)
+
+        NSLayoutConstraint.activate([
+            dpad.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            dpad.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -14),
+            actions.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            actions.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -14)
+        ])
+    }
+}

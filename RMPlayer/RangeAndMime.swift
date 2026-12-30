@@ -1,0 +1,118 @@
+import Foundation
+
+/// Pure, dependency-free helpers for the custom URL scheme handler.
+/// Kept free of UIKit/WebKit so the logic can be unit-tested anywhere.
+enum RangeAndMime {
+
+    // MARK: - MIME
+
+    static func mimeType(forPathExtension ext: String) -> String {
+        switch ext.lowercased() {
+        case "html", "htm": return "text/html; charset=utf-8"
+        case "js", "mjs": return "text/javascript; charset=utf-8"
+        case "css": return "text/css; charset=utf-8"
+        case "json": return "application/json; charset=utf-8"
+        case "txt", "md": return "text/plain; charset=utf-8"
+        case "xml": return "application/xml; charset=utf-8"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "gif": return "image/gif"
+        case "bmp": return "image/bmp"
+        case "svg": return "image/svg+xml"
+        case "ico": return "image/x-icon"
+        case "ogg": return "audio/ogg"
+        case "oga": return "audio/ogg"
+        case "m4a": return "audio/mp4"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
+        case "aac": return "audio/aac"
+        case "flac": return "audio/flac"
+        case "opus": return "audio/opus"
+        case "webm": return "video/webm"
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "wasm": return "application/wasm"
+        case "ttf": return "font/ttf"
+        case "otf": return "font/otf"
+        case "woff": return "font/woff"
+        case "woff2": return "font/woff2"
+        // RPG Maker encrypted assets and other binary payloads.
+        case "rpgmvp", "rpgmvo", "rpgmvm",
+             "png_", "ogg_", "m4a_", "mp3_", "wav_", "jpg_", "jpeg_", "webp_":
+            return "application/octet-stream"
+        default:
+            return "application/octet-stream"
+        }
+    }
+
+    // MARK: - Path safety
+
+    /// Splits a URL path into safe relative components.
+    /// Returns nil if the path tries to escape the game root (".." etc.).
+    /// An empty result means "the root itself" (caller serves index.html).
+    static func safeComponents(fromURLPath path: String) -> [String]? {
+        var result: [String] = []
+        for raw in path.split(separator: "/", omittingEmptySubsequences: true) {
+            let part = String(raw)
+            if part == "." { continue }
+            if part == ".." { return nil }
+            if part.contains("\0") { return nil }
+            result.append(part)
+        }
+        return result
+    }
+
+    /// True when `candidate` (already standardized) is `root` or inside it.
+    static func isPath(_ candidate: String, insideRoot root: String) -> Bool {
+        let r = root.hasSuffix("/") ? String(root.dropLast()) : root
+        return candidate == r || candidate.hasPrefix(r + "/")
+    }
+
+    // MARK: - HTTP Range
+
+    struct ByteRange: Equatable {
+        var start: Int64
+        var end: Int64 // inclusive
+        var length: Int64 { end - start + 1 }
+    }
+
+    enum RangeResult: Equatable {
+        case full              // no / ignorable Range header
+        case partial(ByteRange)
+        case unsatisfiable     // -> 416
+    }
+
+    /// Parses a single-range `Range: bytes=...` header against a file size.
+    /// Multi-range requests fall back to the first range (WebKit does not
+    /// send multi-range for media playback).
+    static func parseRange(header: String?, fileSize: Int64) -> RangeResult {
+        guard let header = header, !header.isEmpty else { return .full }
+        let trimmed = header.trimmingCharacters(in: .whitespaces)
+        guard trimmed.lowercased().hasPrefix("bytes=") else { return .full }
+        let spec = String(trimmed.dropFirst("bytes=".count))
+        let first = spec.split(separator: ",", omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        let parts = first.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return .full }
+        let startText = parts[0].trimmingCharacters(in: .whitespaces)
+        let endText = parts[1].trimmingCharacters(in: .whitespaces)
+        if fileSize <= 0 { return .unsatisfiable }
+
+        if startText.isEmpty {
+            // Suffix range: last N bytes.
+            guard let suffix = Int64(endText), suffix > 0 else { return .unsatisfiable }
+            let start = max(0, fileSize - suffix)
+            return .partial(ByteRange(start: start, end: fileSize - 1))
+        }
+        guard let start = Int64(startText), start >= 0 else { return .full }
+        if start >= fileSize { return .unsatisfiable }
+        var end = fileSize - 1
+        if !endText.isEmpty {
+            guard let parsedEnd = Int64(endText), parsedEnd >= start else {
+                return .unsatisfiable
+            }
+            end = min(parsedEnd, fileSize - 1)
+        }
+        return .partial(ByteRange(start: start, end: end))
+    }
+}
