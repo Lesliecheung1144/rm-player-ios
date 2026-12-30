@@ -71,6 +71,22 @@ def safe_components(path):
         out.append(part)
     return out
 
+# --- mirror of RangeAndMime.audioFallbackExtensions ---
+AUDIO_FALLBACK = {
+    "m4a": ["ogg", "oga", "mp3", "wav"], "ogg": ["m4a", "mp3", "wav"],
+    "oga": ["ogg", "m4a", "mp3", "wav"], "opus": ["ogg", "m4a", "mp3"],
+    "mp3": ["ogg", "m4a", "wav"], "wav": ["ogg", "m4a", "mp3"],
+    "aac": ["m4a", "ogg", "mp3"], "ogg_": ["m4a_"], "m4a_": ["ogg_"],
+}
+def audio_fallback(parts, root):
+    last = parts[-1]
+    base, dot, ext = last.rpartition(".")
+    if not dot: return None
+    for alt in AUDIO_FALLBACK.get(ext.lower(), []):
+        f = resolve(parts[:-1] + [base + "." + alt], root)
+        if f is not None and os.path.isfile(f): return f
+    return None
+
 def resolve(parts, root):
     cur = root
     for part in parts:
@@ -115,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
         comps = safe_components(path)
         if comps is None: return self.send_body(403, b"forbidden")
         if not comps: comps = ["index.html"]
-        f = resolve(comps, WWW)
+        f = resolve(comps, WWW) or audio_fallback(comps, WWW)
         if f is None: return self.send_body(404, b"not found")
         if os.path.isdir(f):
             f = resolve(comps + ["index.html"], WWW)
@@ -162,6 +178,7 @@ def main():
     # stub media payloads (deterministic bytes, not real media)
     with open(os.path.join(WWW, "movies", "test.mp4"), "wb") as f: f.write(bytes(range(256)) * 40)
     with open(os.path.join(WWW, "audio", "test.m4a"), "wb") as f: f.write(b"\x00" * 5000)
+    with open(os.path.join(WWW, "audio", "song.ogg"), "wb") as f: f.write(b"OggS" + b"\x00" * 4000)
     with open(os.path.join(WWW, "js", "effekseer.wasm"), "wb") as f: f.write(b"\x00asm" + b"\x00" * 100)
     with open(os.path.join(WWW, "img", "pic.rpgmvp"), "wb") as f: f.write(b"RPGMV" + b"\x00" * 50)
 
@@ -207,6 +224,17 @@ def main():
     st, hd, body = fetch(port, "/img/pic.rpgmvp")
     check("encrypted asset octet-stream", st == 200
           and hd.get("Content-Type") == "application/octet-stream")
+    st, hd, body = fetch(port, "/audio/song.m4a")
+    check("m4a request falls back to ogg file",
+          st == 200 and hd.get("Content-Type") == "audio/ogg"
+          and body.startswith(b"OggS"))
+    st, hd, body = fetch(port, "/audio/test.ogg")
+    check("ogg request falls back to m4a file",
+          st == 200 and hd.get("Content-Type") == "audio/mp4")
+    st, hd, body = fetch(port, "/audio/missing.m4a")
+    check("missing audio still 404", st == 404)
+    st, hd, body = fetch(port, "/img/missing.png")
+    check("non-audio has no fallback", st == 404)
     server.shutdown()
 
     # --- bootstrap JS (FPS overlay + low-res DPR clamp) run under node ---
@@ -222,6 +250,8 @@ def main():
           and '"lowResEnabled"' in swift)
     check("low-res toggle reloads", "confirmToggleLowRes" in swift
           and "webView.reload()" in swift)
+    check("canvas fit left to engine (no canvas stretch rule)",
+          "canvas{" not in swift and "width:100%;height:100%" in swift)
     if m:
         template = m.group(1)
         harness = r'''
@@ -305,12 +335,140 @@ console.log(JSON.stringify({
             check("fps div topmost + touch-through",
                   "z-index:2147483647" in on["css"]
                   and "pointer-events:none" in on["css"])
+            check("fps inside safe area (Dynamic Island)",
+                  "env(safe-area-inset-left" in on["css"]
+                  and "env(safe-area-inset-top" in on["css"])
             check("fps counts ~60", on["fpsText"] in ("59 FPS", "60 FPS", "61 FPS"))
             check("fps toggle off removes div", on["divCountAfterOff"] == 0)
             check("fps off by default", off["divCount"] == 0)
             check("pixi renderer dropped to 1x + logical resize",
                   on["rendererResolution"] == 1
                   and on["rendererResized"] == [816, 624])
+
+
+    # --- Vorbis decodeAudioData polyfill under node, real ogg ---
+    vorbis_swift = open(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "RMPlayer",
+        "VorbisAudioJS.swift"), encoding="utf-8").read()
+    vm_ = re.search(r'static let script = #"""(.*?)"""#', vorbis_swift, re.S)
+    check("vorbis script embedded", vm_ is not None)
+    check("vorbis script offline (no http fetch)",
+          vm_ is not None and "http://" not in vm_.group(1)
+          and "https://" not in vm_.group(1).replace(
+              "https://github.com/nothings/stb", "").replace(
+              "https://github.com/spessasus/stb-vorbis", ""))
+    if vm_:
+        import shutil, subprocess, tempfile
+        check("ffmpeg available for ogg sample", shutil.which("ffmpeg") is not None)
+        harness = r"""
+const fs = require('fs'), vm = require('vm');
+const script = fs.readFileSync(process.argv[2], 'utf8');
+const oggPath = process.argv[3], mode = process.argv[4];
+global.window = globalThis;
+class FakeBuffer {
+  constructor(ch, len, rate) { this.numberOfChannels = ch; this.length = len;
+    this.sampleRate = rate; this._d = Array.from({length: ch}, () => new Float32Array(len)); }
+  copyToChannel(src, i) { this._d[i].set(src); }
+  getChannelData(i) { return this._d[i]; }
+}
+class FakeAudioContext {
+  createBuffer(ch, len, rate) { return new FakeBuffer(ch, len, rate); }
+  decodeAudioData(data, ok, err) {  // native: cannot do Vorbis
+    const u = new Uint8Array(data);
+    if (u[0] === 0x4f && u[1] === 0x67) {
+      const e = new Error('native cannot decode ogg');
+      if (err) err(e);
+      return Promise.reject(e);
+    }
+    const b = new FakeBuffer(1, 4, 48000);
+    if (ok) ok(b);
+    return Promise.resolve(b);
+  }
+}
+global.AudioContext = FakeAudioContext;
+delete global.webkitAudioContext; delete global.OfflineAudioContext;
+global.HTMLMediaElement = class {
+  canPlayType(t) { return t.includes('mp4') ? 'maybe' : ''; }
+};
+if (mode === 'worker') {
+  global.Blob = class { constructor(parts) { this.parts = parts; } };
+  global.URL.createObjectURL = blob => { global.__src = blob.parts.join(''); return 'blob:fake'; };
+  global.Worker = class {
+    constructor(url) {
+      const self = this;
+      const ctx = { console, setTimeout, clearTimeout, WebAssembly,
+                    Uint8Array, Float32Array, Promise, Error, atob: global.atob };
+      ctx.self = ctx;
+      ctx.postMessage = msg => setImmediate(() => self.onmessage && self.onmessage({ data: msg }));
+      vm.createContext(ctx);
+      vm.runInContext(global.__src, ctx);
+      this._ctx = ctx;
+    }
+    postMessage(msg) { const c = this._ctx; setImmediate(() => c.onmessage({ data: msg })); }
+    terminate() {}
+  };
+} else {
+  delete global.Worker;
+}
+eval(script);
+(async () => {
+  const out = {};
+  const el = new HTMLMediaElement();
+  out.canPlayOgg = el.canPlayType('audio/ogg; codecs="vorbis"');
+  out.canPlayMp4 = el.canPlayType('audio/mp4');
+  const ctx = new AudioContext();
+  const ogg = fs.readFileSync(oggPath);
+  const ab = ogg.buffer.slice(ogg.byteOffset, ogg.byteOffset + ogg.byteLength);
+  const t0 = Date.now();
+  const buf = await ctx.decodeAudioData(ab.slice(0));
+  out.decodeMs = Date.now() - t0;
+  out.sampleRate = buf.sampleRate; out.channels = buf.numberOfChannels;
+  out.length = buf.length;
+  let peak = 0; for (const v of buf.getChannelData(0)) peak = Math.max(peak, Math.abs(v));
+  out.peak = peak;
+  out.callback = await new Promise(res => {
+    ctx.decodeAudioData(ab.slice(0),
+      b => res('ok:' + b.length), e => res('err:' + e.message));
+  });
+  const wav = new Uint8Array([0x52,0x49,0x46,0x46,0,0,0,0]).buffer;
+  const native = await ctx.decodeAudioData(wav);
+  out.nativePassthrough = native.sampleRate;
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        with tempfile.TemporaryDirectory() as td:
+            ogg = os.path.join(td, "tone.ogg")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+                            "-i", "sine=frequency=440:duration=1",
+                            "-ar", "44100", "-ac", "2", "-c:a", "libvorbis",
+                            "-metadata", "LOOPSTART=22050",
+                            "-metadata", "LOOPLENGTH=22050", ogg],
+                           check=True, timeout=30)
+            check("ogg sample carries LOOPSTART comment (MV loop)",
+                  b"LOOPSTART" in open(ogg, "rb").read())
+            scr = os.path.join(td, "vorbis.js"); har = os.path.join(td, "h.js")
+            open(scr, "w", encoding="utf-8").write(vm_.group(1))
+            open(har, "w", encoding="utf-8").write(harness)
+            for mode in ("main", "worker"):
+                proc = subprocess.run(["node", har, scr, ogg, mode],
+                                      capture_output=True, text=True, timeout=60)
+                check(f"vorbis hook runs ({mode})", proc.returncode == 0)
+                if proc.returncode != 0:
+                    print(proc.stderr[-2000:]); continue
+                r = json.loads(proc.stdout.strip().splitlines()[-1])
+                print(f"  [{mode}] decode {r['decodeMs']}ms peak {r['peak']:.3f}")
+                check(f"canPlayType ogg probably ({mode})",
+                      r["canPlayOgg"] == "probably")
+                check(f"canPlayType mp4 untouched ({mode})",
+                      r["canPlayMp4"] == "maybe")
+                check(f"ogg decoded 44100 stereo 1s ({mode})",
+                      r["sampleRate"] == 44100 and r["channels"] == 2
+                      and abs(r["length"] - 44100) < 2000)
+                check(f"ogg PCM non-silent ({mode})", r["peak"] > 0.01)
+                check(f"callback form works ({mode})",
+                      r["callback"].startswith("ok:"))
+                check(f"non-ogg native passthrough ({mode})",
+                      r["nativePassthrough"] == 48000)
 
     print(f"\n{len(fails)} failures" if fails else "\nALL PASS")
     return 1 if fails else 0

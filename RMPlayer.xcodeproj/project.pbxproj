@@ -12,6 +12,7 @@
 		AA0000000000000000000003 /* GameSchemeHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000003 /* GameSchemeHandler.swift */; };
 		AA0000000000000000000004 /* GameStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000004 /* GameStore.swift */; };
 		AA0000000000000000000005 /* RangeAndMime.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000005 /* RangeAndMime.swift */; };
+		AA0000000000000000000007 /* VorbisAudioJS.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000009 /* VorbisAudioJS.swift */; };
 		AA0000000000000000000006 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000007 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -23,6 +24,7 @@
 		BB0000000000000000000005 /* RangeAndMime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RangeAndMime.swift; sourceTree = "<group>"; };
 		BB0000000000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BB0000000000000000000007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BB0000000000000000000009 /* VorbisAudioJS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VorbisAudioJS.swift; sourceTree = "<group>"; };
 		BB0000000000000000000008 /* RMPlayer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RMPlayer.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -53,6 +55,7 @@
 				BB0000000000000000000003 /* GameSchemeHandler.swift */,
 				BB0000000000000000000004 /* GameStore.swift */,
 				BB0000000000000000000005 /* RangeAndMime.swift */,
+				BB0000000000000000000009 /* VorbisAudioJS.swift */,
 				BB0000000000000000000007 /* Assets.xcassets */,
 				BB0000000000000000000006 /* Info.plist */,
 			);
@@ -141,6 +144,7 @@
 				AA0000000000000000000003 /* GameSchemeHandler.swift in Sources */,
 				AA0000000000000000000004 /* GameStore.swift in Sources */,
 				AA0000000000000000000005 /* RangeAndMime.swift in Sources */,
+				AA0000000000000000000007 /* VorbisAudioJS.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

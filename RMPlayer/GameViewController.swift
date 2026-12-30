@@ -83,6 +83,12 @@ final class GameViewController: UIViewController,
     private func refreshUserScripts() {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
+        // Ogg Vorbis decodeAudioData polyfill must hook prototypes
+        // before any game script creates an AudioContext.
+        controller.addUserScript(
+            WKUserScript(source: VorbisAudioJS.script,
+                         injectionTime: .atDocumentStart,
+                         forMainFrameOnly: true))
         controller.addUserScript(
             WKUserScript(source: Self.bootstrapJS(fps: fpsEnabled,
                                                   lowRes: lowResEnabled),
@@ -136,7 +142,12 @@ final class GameViewController: UIViewController,
                      (document.head || document.documentElement).appendChild(meta); }
         meta.content = 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover';
         var style = document.createElement('style');
-        style.textContent = 'html,body{margin:0;padding:0;overflow:hidden;background:#000;' +
+        // Canvas fit is the engine's job: MV/MZ scale their canvas
+        // by min(vw/width, vh/height) and center it, so a 4:3-ish
+        // game fills the height with side bars (no stretching).
+        // The shell only guarantees html/body cover the full
+        // viewport and never overrides canvas size/position.
+        style.textContent = 'html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;' +
           '-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none;}';
         (document.head || document.documentElement).appendChild(style);
       } catch (e) {}
@@ -154,6 +165,7 @@ final class GameViewController: UIViewController,
           }
         } catch (e) {}
       }
+      document.addEventListener('touchstart', unlockAudio, true);
       document.addEventListener('touchend', unlockAudio, true);
       document.addEventListener('click', unlockAudio, true);
 
@@ -190,7 +202,11 @@ final class GameViewController: UIViewController,
           if (fpsDiv) return;
           fpsDiv = document.createElement('div');
           fpsDiv.textContent = '-- FPS';
-          fpsDiv.style.cssText = 'position:fixed;left:8px;top:8px;' +
+          // Inside the safe area: in landscape the Dynamic Island
+          // sits on the left edge and would cover a corner label.
+          fpsDiv.style.cssText = 'position:fixed;' +
+            'left:calc(env(safe-area-inset-left, 0px) + 8px);' +
+            'top:calc(env(safe-area-inset-top, 0px) + 6px);' +
             'z-index:2147483647;pointer-events:none;' +
             'font:12px monospace;color:#7cfc00;' +
             'background:rgba(0,0,0,0.45);padding:2px 6px;border-radius:4px;';

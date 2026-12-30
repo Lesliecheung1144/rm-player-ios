@@ -57,7 +57,8 @@ final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         var parts = components.isEmpty ? ["index.html"] : components
-        guard var fileURL = resolve(parts: parts, under: root) else {
+        guard var fileURL = resolve(parts: parts, under: root)
+                ?? resolveAudioFallback(parts: parts, under: root) else {
             fail(task, code: 404)
             return
         }
@@ -167,6 +168,27 @@ final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
             current = current.appendingPathComponent(match)
         }
         return current
+    }
+
+    /// When the exact audio file is missing, try the same basename
+    /// with alternate audio extensions (MV/MZ ask for .m4a on mobile
+    /// even when only .ogg ships). MIME is derived from the actual
+    /// file served, so the page sees the real format.
+    private func resolveAudioFallback(parts: [String], under root: URL) -> URL? {
+        guard let last = parts.last else { return nil }
+        let ext = (last as NSString).pathExtension
+        let fallbacks = RangeAndMime.audioFallbackExtensions(forExtension: ext)
+        guard !fallbacks.isEmpty else { return nil }
+        let base = (last as NSString).deletingPathExtension
+        for alt in fallbacks {
+            var altParts = parts
+            altParts[altParts.count - 1] = base + "." + alt
+            if let url = resolve(parts: altParts, under: root),
+               !GameStore.shared.isDirectory(url) {
+                return url
+            }
+        }
+        return nil
     }
 
     private func respond(task: WKURLSchemeTask, url: URL, status: Int,

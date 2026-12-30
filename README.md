@@ -26,8 +26,11 @@
   「清除存档数据」会清掉壳里所有游戏的存档，操作前有确认弹窗。
 - 游戏文件必须已完整下载到手机本地（iCloud 里带云朵图标的先点下载），
   否则自动查找可能找不到或读文件失败。
-- `movies/` 里的 webm 视频在 iOS 上可能播不了，mp4（H.264）才稳；
-  音频 ogg 在新 iOS 大多可播，m4a 更稳。需要时对数据包做转码（不在壳里处理）。
+- `movies/` 里的 webm 视频在 iOS 上可能播不了，mp4（H.264）才稳。
+- 音频：iOS 的 WebAudio 解不了 Ogg Vorbis，壳内嵌了 stb_vorbis
+  WASM 解码器（离线，无联网）接管 `decodeAudioData`，并对
+  .m4a/.ogg 做同名扩展名回退，所以只带 ogg 的游戏也能出声，
+  BGM 的 LOOPSTART 无缝循环由引擎读注释实现、不受影响。
 - 依赖 NW.js / Node 的插件（`require('fs')` 等）在 iOS 壳里无法工作；
   纯网页插件一般没问题。
 - v1 只支持选文件夹，不支持导入 zip（几 GB 的 zip64 解压风险高，先不做）。

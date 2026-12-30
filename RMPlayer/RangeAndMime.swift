@@ -46,6 +46,30 @@ enum RangeAndMime {
         }
     }
 
+    // MARK: - Audio extension fallback
+
+    /// Alternate audio extensions to try when the requested file does
+    /// not exist. MV/MZ request .m4a on mobile user agents even when
+    /// the game only ships .ogg (and vice versa on desktop-authored
+    /// packs), so serve the same-named file in another format; the
+    /// injected Vorbis decoder handles .ogg content either way.
+    /// Returns [] for non-audio extensions.
+    static func audioFallbackExtensions(forExtension ext: String) -> [String] {
+        switch ext.lowercased() {
+        case "m4a": return ["ogg", "oga", "mp3", "wav"]
+        case "ogg": return ["m4a", "mp3", "wav"]
+        case "oga": return ["ogg", "m4a", "mp3", "wav"]
+        case "opus": return ["ogg", "m4a", "mp3"]
+        case "mp3": return ["ogg", "m4a", "wav"]
+        case "wav": return ["ogg", "m4a", "mp3"]
+        case "aac": return ["m4a", "ogg", "mp3"]
+        // RPG Maker encrypted audio variants.
+        case "ogg_": return ["m4a_"]
+        case "m4a_": return ["ogg_"]
+        default: return []
+        }
+    }
+
     // MARK: - Path safety
 
     /// Splits a URL path into safe relative components.
