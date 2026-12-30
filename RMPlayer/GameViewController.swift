@@ -287,28 +287,41 @@ final class GameViewController: UIViewController,
       // parameter that is empty/missing in web mode and the whole
       // game dies at boot (device 2026-12-30 MZ game:
       // PANDA_ProgressTextWindow JSON Parse error Unexpected EOF).
-      // Empty/undefined/null/whitespace -> {} with rate-limited
+      // Empty/undefined/null/whitespace -> [] with rate-limited
       // warn; valid JSON untouched; invalid JSON still throws
       // (and is logged) so real data corruption stays visible.
       if (!window.__rmJsonParseGuard) {
         window.__rmJsonParseGuard = true;
         var __rmNativeJsonParse = JSON.parse;
         var __rmJsonEmptyWarns = 0;
+        var __rmJsonInvalidCount = 0;
         JSON.parse = function(text, reviver) {
           if (text === undefined || text === null ||
               (typeof text === 'string' && text.trim() === '')) {
             if (__rmJsonEmptyWarns < 5 && window.__rmDiag) {
               __rmJsonEmptyWarns++;
-              window.__rmDiag('JSON.parse empty input -> {} ' +
-                '(plugin parameter guard)', 'warn');
+              window.__rmDiag('JSON.parse empty input -> [] ' +
+                '(array/object-compatible plugin parameter guard)', 'warn');
             }
-            return {};
+            // v1.20: return an ARRAY, not {}. Device MZ plugin
+            // expected an array (ProgressText.unshift) and died on
+            // {}. An array also satisfies object-style access:
+            // .foo is undefined, setting properties works, length/
+            // push/unshift/forEach/map all exist. It is the one
+            // value compatible with both parameter shapes.
+            return [];
           }
           try {
             return __rmNativeJsonParse.call(JSON, text, reviver);
           } catch (e) {
-            if (window.__rmDiag) {
-              window.__rmDiag('JSON.parse invalid input rethrown: ' +
+            // Plugins routinely probe-parse plain strings; logging
+            // each one flooded the log (v1.19 device). Aggregate:
+            // first, then every 100th.
+            __rmJsonInvalidCount++;
+            if ((__rmJsonInvalidCount === 1 ||
+                 __rmJsonInvalidCount % 100 === 0) && window.__rmDiag) {
+              window.__rmDiag('JSON.parse invalid input rethrown x' +
+                __rmJsonInvalidCount + ' (aggregated): ' +
                 String(text).slice(0, 80), 'warn');
             }
             throw e;

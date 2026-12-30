@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.19 build 20 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.19;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 20;") == 2)
+    check("version 1.20 build 21 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.20;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 21;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -1331,12 +1331,16 @@ eval(bootstrap);
           and "__rm_ls_" in save_swift
           and "identityNote" in save_swift
           and "real.clear()" not in save_swift)
-    check("MZ detect v1.19: rmmz_core.js fallback when only main.js",
-          "rmmz_core.js" in store_swift and "rpg_core.js" in store_swift)
-    check("JSON.parse empty guard v1.19 in bootstrap",
+    check("MZ detect v1.20: rmmz_* listing + main.js/System.json sniff",
+          'hasPrefix("rmmz_")' in store_swift
+          and 'hasPrefix("rpg_")' in store_swift
+          and "mainJS.contains" in store_swift
+          and "advanced" in store_swift)
+    check("JSON.parse guard v1.20: [] compat + invalid aggregated",
           "__rmJsonParseGuard" in swift
-          and "JSON.parse empty input" in swift
-          and "invalid input rethrown" in swift)
+          and "JSON.parse empty input -> []" in swift
+          and "return [];" in swift
+          and "__rmJsonInvalidCount % 100" in swift)
     check("orphaned save recovery: scan, richest, copy not move, meta guard",
           "recoverOrphanedSavesIfEmpty" in save_swift
           and "identity.json" in save_swift

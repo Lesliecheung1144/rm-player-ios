@@ -207,12 +207,29 @@ final class GameStore {
             // loads the core scripts itself; judge by the core
             // files actually present in js/.
             let jsDir = root.appendingPathComponent("js", isDirectory: true)
-            if fm.fileExists(atPath: jsDir.appendingPathComponent(
-                "rmmz_core.js").path) {
+            let jsNames = (try? fm.contentsOfDirectory(
+                atPath: jsDir.path)) ?? []
+            if jsNames.contains(where: { $0.hasPrefix("rmmz_") }) {
                 engine = "MZ"
-            } else if fm.fileExists(atPath: jsDir.appendingPathComponent(
-                "rpg_core.js").path) {
+            } else if jsNames.contains(where: { $0.hasPrefix("rpg_") }) {
                 engine = "MV"
+            } else {
+                // Core files may be renamed/obfuscated; sniff
+                // main.js (MZ lists rmmz_* script URLs there) and
+                // data/System.json (MZ-only "advanced" block).
+                let mainJS = (try? String(
+                    contentsOf: jsDir.appendingPathComponent("main.js"),
+                    encoding: .utf8)) ?? ""
+                let systemJSON = (try? String(
+                    contentsOf: root.appendingPathComponent(
+                        "data/System.json"),
+                    encoding: .utf8)) ?? ""
+                if mainJS.contains("rmmz_") ||
+                    systemJSON.contains("\"advanced\"") {
+                    engine = "MZ"
+                } else if mainJS.contains("rpg_") {
+                    engine = "MV"
+                }
             }
         }
 
