@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.15 build 16 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.15;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 16;") == 2)
+    check("version 1.16 build 17 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.16;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 17;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -419,11 +419,14 @@ def main():
           and "output peak=" in swift
           and "__rmStartFallbackBgm" in swift
           and "fallback BGM playing" in swift)
-    check("memory: image queue + downsample + heap log",
-          "__rmInstallImageQueue" in swift
-          and "__rmImgMaxConcurrent = 4" in swift
-          and "__rmDownsampleBitmap" in swift
-          and "performance.memory" in swift)
+    check("memory: queue+downsample REMOVED (v1.15 tiling regression), heap kept",
+          "__rmInstallImageQueue" not in swift
+          and "__rmDownsampleBitmap" not in swift
+          and "__rmImgQueue" not in swift
+          and "downsampled bitmap" not in swift
+          and "loadBitmap" not in swift
+          and "performance.memory" in swift
+          and "loadMapData-deferred" in swift)
     check("overlay toggles: ack + bootstrap fallback + documentElement",
           "setOverlay" in swift and "missing" in swift
           and "__rmBootstrapInstalled" in swift
@@ -541,24 +544,6 @@ function run(fps, lowRes, withGraphics) {
   const diagDivs = body.children.filter(c => c.innerHTML);
   out.diagPlaceholder = diagDivs.length ? diagDivs[diagDivs.length-1].innerHTML : '';
   global.__rmSetDiag(false);
-  // image load queue: max 4 concurrent
-  let imgStarted = 0; const imgPending = [];
-  global.Bitmap = class { constructor(w, h) {
-      this.width = w; this.height = h; this._loadListeners = []; }
-    addLoadListener(fn) { this._loadListeners.push(fn); } };
-  global.ImageManager = { loadBitmap(folder, name) {
-      imgStarted++;
-      const b = new global.Bitmap(100, 100);
-      b._name = name; imgPending.push(b); return b; } };
-  intervals.forEach(f => { try { f(); } catch (e) {} });
-  const placeholders = [];
-  for (let i = 0; i < 6; i++)
-    placeholders.push(global.ImageManager.loadBitmap('img/', 'p' + i));
-  out.imgStartedAtCap = imgStarted;
-  out.imgQueueStats = global.__rmImgQueueStats();
-  // complete first load -> queue pumps one more
-  imgPending[0]._loadListeners.slice().forEach(fn => fn(imgPending[0]));
-  out.imgStartedAfterPump = imgStarted;
   // fallback BGM player: direct to destination
   out.fallbackResult = null;
   const fakeCtx = { state: 'running', destination: { id: 'dest' },
@@ -639,10 +624,6 @@ Promise.resolve(rOn.fallbackPromise).then(() => {
                   and on["okLatest"] == "ok"
                   and on["okPressedTime"] is True
                   and on["cancelTriggered"] is True)
-            check("image load queue caps concurrency at 4 + pumps",
-                  on["imgStartedAtCap"] == 4
-                  and on["imgQueueStats"]["queued"] == 2
-                  and on["imgStartedAfterPump"] == 5)
             check("fallback BGM player plays direct to destination",
                   on["fallbackResult"] is True)
             check("overlay toggles ack + show immediately",
@@ -1039,7 +1020,7 @@ eval(bootstrap);
   out.imageCacheLimit = global.ImageManager._imageCache.limit;
   out.pixiGcIdle = global.PIXI.settings.GC_MAX_IDLE;
   out.textureGcIdle = global.Graphics._renderer.textureGC.maxIdle;
-  out.clearResult = global.__rmClearImageCaches('test');
+  out.clearResult = global.__rmClearImageCaches('memory-warning test');
   out.clearReq = clearReq; out.gcRuns = gcRuns; out.truncated = truncated;
   // Statechange running with pending replay force-restarts BGM
   // even without the recovery state machine running.
@@ -1180,7 +1161,7 @@ eval(bootstrap);
             check("clear image caches: request queue + truncate + texture GC",
                   r["clearReq"] >= 1 and r["gcRuns"] >= 1
                   and r["truncated"] >= 1
-                  and "clear image caches (test)" in msgs)
+                  and "clear image caches (memory-warning test)" in msgs)
             check("statechange running force-restarts pending BGM",
                   r["statechangeRestarted"]
                   and "statechange running -> force" in msgs)

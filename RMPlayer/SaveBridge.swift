@@ -38,6 +38,11 @@ final class SaveStore {
     /// prefix + recovered key count, surfaced in the diag log.
     private(set) var recoveredFrom: String?
     private(set) var recoveredKeys = 0
+    /// Load diagnostics for the 0-keys mystery (device v1.15:
+    /// ready with 0 keys, migrated=yes): distinguishes missing
+    /// file / corrupt JSON / marker-only store (cleared) so the
+    /// diag log says why instead of just "0 keys".
+    private(set) var loadNote = "not-loaded"
     private let directory: URL
     private var values: [String: String] = [:]
     private var chunkBuffers: [String: [Int: String]] = [:]
@@ -138,10 +143,24 @@ final class SaveStore {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: storeFile),
-              let object = try? JSONSerialization.jsonObject(with: data),
-              let dict = object as? [String: String] else { return }
-        values = dict
+        guard FileManager.default.fileExists(atPath: storeFile.path)
+        else { loadNote = "store.json missing (fresh or cleared)"; return }
+        do {
+            let data = try Data(contentsOf: storeFile)
+            let object = try JSONSerialization.jsonObject(with: data)
+            guard let dict = object as? [String: String] else {
+                loadNote = "store.json not a string dict (\(data.count)B)"
+                return
+            }
+            values = dict
+            loadNote = "store.json \(data.count)B, " +
+                "\(dict.count) raw keys" +
+                (realKeyCount == 0 && migrated
+                    ? " (marker only: saves were cleared or never written)"
+                    : "")
+        } catch {
+            loadNote = "store.json load FAIL: \(error)"
+        }
     }
 
     var totalBytes: Int {
@@ -206,6 +225,7 @@ final class SaveStore {
             "bytes": preloadedBytes,
             "large": totalBytes > Self.largePreloadThreshold,
             "dropped": dropped,
+            "loadNote": loadNote,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: meta),
            let json = String(data: data, encoding: .utf8) {
@@ -397,6 +417,11 @@ enum SaveBridgeJS {
        (meta.recoveredKeys
          ? ', recovered ' + meta.recoveredKeys + ' keys from dir ' +
            meta.recoveredFrom
+         : '') +
+       (Object.keys(data).length === 0
+         ? ' [0 keys: ' + (meta.loadNote || 'no native note') +
+           '; real localStorage keys=' +
+           (real ? real.length : 'unavailable') + ']'
          : ''));
 
   var shim = {

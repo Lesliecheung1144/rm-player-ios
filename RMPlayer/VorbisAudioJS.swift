@@ -508,10 +508,33 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
       mediaProto.__rmVorbisHooked = true;
       try {
         var probe = document.createElement('audio');
-        window.__rmDiag("canPlayType native ogg='" +
-          origCanPlay.call(probe, 'audio/ogg; codecs="vorbis"') +
-          "' m4a='" + origCanPlay.call(probe, 'audio/mp4') + "'");
-      } catch (e) {}
+        var nOgg = origCanPlay.call(probe,
+          'audio/ogg; codecs="vorbis"');
+        var nM4a = origCanPlay.call(probe, 'audio/mp4');
+        window.__rmDiag("canPlayType native ogg='" + nOgg +
+          "' m4a='" + nM4a + "' readyState=" +
+          (document.readyState || '?') +
+          (nM4a === ''
+            ? ' [native m4a empty: media stack not ready at ' +
+              'documentStart or audio session inactive; hooked ' +
+              'ogg still returns probably, re-probe on load]'
+            : ''));
+        if (nM4a === '' && window.addEventListener) {
+          window.addEventListener('load', function() {
+            try {
+              var p2 = document.createElement('audio');
+              window.__rmDiag("canPlayType re-probe on load ogg='" +
+                origCanPlay.call(p2,
+                  'audio/ogg; codecs="vorbis"') +
+                "' m4a='" + origCanPlay.call(p2, 'audio/mp4') +
+                "' hooked ogg='" +
+                mediaProto.canPlayType.call(p2, 'audio/ogg') + "'");
+            } catch (e) {}
+          });
+        }
+      } catch (e) {
+        window.__rmDiag('canPlayType probe FAIL ' + e, 'warn');
+      }
       mediaProto.canPlayType = function(type) {
         if (type && /^(audio|application)\/ogg/i.test(type)) return 'probably';
         if (type && /^audio\/vorbis/i.test(type)) return 'probably';

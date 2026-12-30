@@ -1197,8 +1197,9 @@ final class GameViewController: UIViewController,
       // are untouched (no clearTextureCache), so no black frames.
       window.__rmClearImageCaches = function(reason) {
         var did = [];
+        var hard = /memory-warning|manual/.test(reason || '');
         try {
-          if (window.ImageManager &&
+          if (hard && window.ImageManager &&
               typeof ImageManager.clearRequest === 'function') {
             ImageManager.clearRequest();
             did.push('ImageManager.clearRequest');
@@ -1214,19 +1215,17 @@ final class GameViewController: UIViewController,
           }
           caches.forEach(function(cache) {
             if (!cache) return;
-            // Temporarily zero the limit so _truncateCache
-            // actually evicts, then restore the cap.
-            var savedLimit = cache.limit;
+            // Gentle: truncate only down to the cap, never zero
+            // it. Zeroing evicted current-scene textures too and
+            // left black/tiled frames (device v1.15). LRU order
+            // means the oldest (previous scene) entries go first.
             try {
-              if (typeof savedLimit === 'number') cache.limit = 0;
               if (typeof cache._truncateCache === 'function') {
                 cache._truncateCache();
-                did.push('imageCache._truncateCache');
+                did.push('imageCache._truncateCache(cap=' +
+                         cache.limit + ')');
               }
             } catch (e) {}
-            if (typeof savedLimit === 'number') {
-              cache.limit = savedLimit;
-            }
           });
         } catch (e) {}
         try {
@@ -1256,10 +1255,8 @@ final class GameViewController: UIViewController,
         }
         return __rmImageFileCount;
       };
-      // Scene/map change is the jetsam moment (Now Loading):
-      // drop image + audio caches before the new map loads its
-      // sequence frames. Hook DataManager.loadMapData and
-      // Scene_Map create/terminate when they appear.
+      // Scene/map change is the jetsam moment (Now Loading), but
+      // cleanup must be gentle and deferred (see below).
       function __rmInstallSceneMemoryHooks() {
         try {
           var dm = window.DataManager;
@@ -1267,9 +1264,30 @@ final class GameViewController: UIViewController,
               !dm.loadMapData.__rmWrapped) {
             var origLoad = dm.loadMapData;
             var wrappedLoad = function(mapId) {
-              window.__rmClearImageCaches('loadMapData ' + mapId);
-              window.__rmClearAudioCaches('loadMapData ' + mapId);
-              return origLoad.apply(this, arguments);
+              var result = origLoad.apply(this, arguments);
+              // Defer cleanup until the new map is loaded: clearing
+              // before/during load evicted textures the incoming
+              // scene still needed. After load, LRU truncate only
+              // drops the previous scene's leftovers.
+              var polls = 0;
+              var iv = setInterval(function() {
+                polls++;
+                var loaded = false;
+                try {
+                  loaded = (typeof dm.isMapLoaded === 'function')
+                    ? dm.isMapLoaded() : !!window.$dataMap;
+                } catch (e) {}
+                if (loaded || polls > 120) {
+                  clearInterval(iv);
+                  __rmDiagLog('memory: loadMapData ' + mapId +
+                    ' loaded=' + loaded + ', deferred cleanup');
+                  window.__rmClearImageCaches(
+                    'loadMapData-deferred ' + mapId);
+                  window.__rmClearAudioCaches(
+                    'loadMapData-deferred ' + mapId);
+                }
+              }, 250);
+              return result;
             };
             wrappedLoad.__rmWrapped = true;
             dm.loadMapData = wrappedLoad;
@@ -1278,19 +1296,21 @@ final class GameViewController: UIViewController,
         } catch (e) {}
         try {
           var smap = window.Scene_Map;
-          if (smap && smap.prototype) {
-            ['create', 'terminate'].forEach(function(fn) {
-              var orig = smap.prototype[fn];
-              if (typeof orig === 'function' && !orig.__rmWrapped) {
-                var wrapped = function() {
-                  window.__rmClearImageCaches('Scene_Map.' + fn);
-                  return orig.apply(this, arguments);
-                };
-                wrapped.__rmWrapped = true;
-                smap.prototype[fn] = wrapped;
-                __rmDiagLog('memory: hooked Scene_Map.' + fn);
-              }
-            });
+          if (smap && smap.prototype &&
+              typeof smap.prototype.terminate === 'function' &&
+              !smap.prototype.terminate.__rmWrapped) {
+            var origTerm = smap.prototype.terminate;
+            var wrappedTerm = function() {
+              var r = origTerm.apply(this, arguments);
+              // After terminate the scene is gone; gentle truncate
+              // cannot hurt current textures. create is NOT hooked:
+              // clearing there hit the incoming scene.
+              window.__rmClearImageCaches('Scene_Map.terminate');
+              return r;
+            };
+            wrappedTerm.__rmWrapped = true;
+            smap.prototype.terminate = wrappedTerm;
+            __rmDiagLog('memory: hooked Scene_Map.terminate');
           }
         } catch (e) {}
       }
@@ -1319,154 +1339,13 @@ final class GameViewController: UIViewController,
         return freed;
       };
 
-      // v1.15: still jetsam-killed 3x with a 3M-pixel cache cap
-      // -- the peak is concurrent decode, not steady cache.
-      // Sequence/preload plugins fire hundreds of loadBitmap at
-      // once; each decoded PNG is MBs before cache truncation
-      // ever runs. Limit in-flight loads to 4 with a queue
-      // (placeholder Bitmap handed back immediately, fields
-      // copied in when the real load runs, load listeners
-      // preserved), and downsample oversized bitmaps (>1024px
-      // edge) in our load listener, which registers before the
-      // caller's, so sprites are built from the smaller canvas.
-      var __rmImgActive = 0, __rmImgQueue = [];
-      var __rmImgMaxConcurrent = 4;
-      window.__rmImgQueueStats = function() {
-        return { active: __rmImgActive,
-                 queued: __rmImgQueue.length };
-      };
-      function __rmDownsampleBitmap(bitmap) {
-        try {
-          if (__rmImageFileCount < 10000) return;
-          var w = bitmap.width, h = bitmap.height;
-          if (!w || !h || Math.max(w, h) <= 1024) return;
-          if (!bitmap._canvas ||
-              typeof document.createElement !== 'function') return;
-          var scale = 1024 / Math.max(w, h);
-          var nw = Math.max(1, Math.round(w * scale));
-          var nh = Math.max(1, Math.round(h * scale));
-          var canvas = document.createElement('canvas');
-          canvas.width = nw; canvas.height = nh;
-          var ctx2 = canvas.getContext &&
-            canvas.getContext('2d');
-          if (!ctx2 || !ctx2.drawImage) return;
-          ctx2.drawImage(bitmap._canvas, 0, 0, nw, nh);
-          bitmap._canvas = canvas;
-          bitmap._context = ctx2;
-          bitmap._image = canvas;
-          bitmap._dirty = true;
-          if (bitmap._baseTexture) {
-            try {
-              bitmap._baseTexture.width = nw;
-              bitmap._baseTexture.height = nh;
-              if (bitmap._baseTexture.update) {
-                bitmap._baseTexture.update();
-              }
-            } catch (e) {}
-          }
-          __rmDiagLog('memory: downsampled bitmap ' + w + 'x' +
-            h + ' -> ' + nw + 'x' + nh);
-        } catch (e) {
-          __rmDiagLog('memory: downsample FAIL ' + e, 'warn');
-        }
-      }
-      function __rmInstallImageQueue() {
-        try {
-          var im = window.ImageManager;
-          if (!im || typeof im.loadBitmap !== 'function' ||
-              im.loadBitmap.__rmWrapped) return;
-          var origLoadBitmap = im.loadBitmap;
-          var wrapped = function() {
-            var args = arguments, self = this;
-            if (__rmImgActive >= __rmImgMaxConcurrent &&
-                window.Bitmap) {
-              var placeholder;
-              try { placeholder = new Bitmap(1, 1); }
-              catch (e) { placeholder = null; }
-              if (placeholder) {
-                if (__rmImgQueue.length === 0) {
-                  __rmDiagLog('memory: image load queue ' +
-                    'engaged (max ' + __rmImgMaxConcurrent +
-                    ' concurrent)');
-                }
-                __rmImgQueue.push({ placeholder: placeholder,
-                                    args: args, self: self });
-                return placeholder;
-              }
-            }
-            return __rmRunImageLoad(origLoadBitmap, self, args,
-                                    null);
-          };
-          wrapped.__rmWrapped = true;
-          wrapped.__rmOrig = origLoadBitmap;
-          im.loadBitmap = wrapped;
-          __rmDiagLog('memory: hooked ImageManager.loadBitmap ' +
-            '(max ' + __rmImgMaxConcurrent + ' concurrent)');
-        } catch (e) {
-          __rmDiagLog('memory: image queue hook FAIL ' + e,
-                      'warn');
-        }
-      }
-      function __rmRunImageLoad(orig, self, args, placeholder) {
-        __rmImgActive++;
-        var bitmap;
-        try {
-          bitmap = orig.apply(self, args);
-        } catch (e) {
-          __rmImgActive--;
-          __rmPumpImageQueue(orig);
-          throw e;
-        }
-        var done = false;
-        function finish() {
-          if (done) return;
-          done = true;
-          __rmDownsampleBitmap(bitmap);
-          if (placeholder) {
-            var listeners = placeholder._loadListeners || [];
-            try {
-              for (var k in bitmap) {
-                if (k !== '_loadListeners') {
-                  placeholder[k] = bitmap[k];
-                }
-              }
-            } catch (e) {}
-            placeholder._loadListeners = listeners;
-            listeners.slice().forEach(function(fn) {
-              try { fn(placeholder); } catch (e) {}
-            });
-          }
-          __rmImgActive--;
-          __rmPumpImageQueue(orig);
-        }
-        if (bitmap && typeof bitmap.addLoadListener ===
-            'function') {
-          bitmap.addLoadListener(finish);
-          // Error path: MV sets _loadingState='error' and may
-          // not call load listeners; poll briefly so a failed
-          // image cannot wedge the queue.
-          var polls = 0;
-          var iv = setInterval(function() {
-            polls++;
-            if (done || polls > 100 ||
-                (bitmap._loadingState === 'error')) {
-              clearInterval(iv);
-              if (!done) finish();
-            }
-          }, 100);
-        } else {
-          finish();
-        }
-        return placeholder || bitmap;
-      }
-      function __rmPumpImageQueue(orig) {
-        while (__rmImgActive < __rmImgMaxConcurrent &&
-               __rmImgQueue.length) {
-          var job = __rmImgQueue.shift();
-          __rmRunImageLoad(orig, job.self, job.args,
-                           job.placeholder);
-        }
-      }
+      // v1.16 rollback: v1.15 image-load queue (placeholder
+      // Bitmap field copy) and >1024px downsampling caused
+      // tiled/garbled title art on device -- the engine slices
+      // bitmaps by original dimensions, so resizing the canvas
+      // breaks UVs, and placeholder copies break textures.
+      // Both removed entirely; memory relief stays gentle
+      // (cache cap + deferred truncate + texture GC only).
       // JS heap visibility (WKWebView may not expose
       // performance.memory; log once either way).
       var __rmHeapLogged = false;
@@ -1478,9 +1357,7 @@ final class GameViewController: UIViewController,
               Math.round(performance.memory.usedJSHeapSize /
                          1048576) + 'MB limit=' +
               Math.round((performance.memory
-                .jsHeapSizeLimit || 0) / 1048576) + 'MB' +
-              ' imgActive=' + __rmImgActive +
-              ' imgQueued=' + __rmImgQueue.length);
+                .jsHeapSizeLimit || 0) / 1048576) + 'MB');
             __rmHeapLogged = true;
           } else if (!__rmHeapLogged) {
             __rmHeapLogged = true;
@@ -1492,7 +1369,6 @@ final class GameViewController: UIViewController,
       setInterval(function() {
         __rmInstallMemoryGuard();
         __rmInstallSceneMemoryHooks();
-        __rmInstallImageQueue();
       }, 1000);
 
       // ---- Engine error capture + plugin compat shims ----
