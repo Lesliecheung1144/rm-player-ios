@@ -1,0 +1,81 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    paths:
+      - "**"
+  workflow_dispatch:
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Decode app icon (committed as base64 text)
+        run: |
+          base64 -D -i RMPlayer/Assets.xcassets/AppIcon.appiconset/icon-1024.png.b64 \
+            -o RMPlayer/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          file RMPlayer/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Build (unsigned, arm64, iOS 14+)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project RMPlayer.xcodeproj \
+            -scheme RMPlayer \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package and verify IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/RMPlayer.app"
+          test -d "$APP"
+          echo "== Info.plist =="
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :UISupportedInterfaceOrientations' "$APP/Info.plist"
+          echo "== Binary =="
+          file "$APP/RMPlayer"
+          lipo -info "$APP/RMPlayer"
+          echo "== Must be unsigned =="
+          test ! -e "$APP/_CodeSignature"
+          test ! -e "$APP/embedded.mobileprovision"
+          rm -rf Payload RMPlayer-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry RMPlayer-unsigned.ipa Payload
+          ls -lh RMPlayer-unsigned.ipa
+          shasum -a 256 RMPlayer-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RMPlayer-unsigned-ipa
+          path: RMPlayer-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
