@@ -10,6 +10,30 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         Self.activatePlaybackAudioSession()
+        // LiveContainer guests may not reliably receive
+        // applicationDidBecomeActive; notifications are the
+        // dependable foreground signal. Interruption-ended (call /
+        // other app audio) likewise needs re-activation.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main) { _ in
+            Self.activatePlaybackAudioSessionWithRetries()
+        }
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main) { note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey]
+                    as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw),
+                  type == .ended else { return }
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey]
+                as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(
+                rawValue: optionsRaw)
+            if options.contains(.shouldResume) {
+                Self.activatePlaybackAudioSessionWithRetries()
+            }
+        }
         let window = UIWindow(frame: UIScreen.main.bounds)
         window.rootViewController = GameViewController()
         window.makeKeyAndVisible()
@@ -19,7 +43,20 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         // Re-assert after interruptions (calls, other apps' audio).
-        Self.activatePlaybackAudioSession()
+        Self.activatePlaybackAudioSessionWithRetries()
+    }
+
+    /// setActive can transiently fail right at foreground return
+    /// while the system is still handing audio back; retry a few
+    /// times instead of giving up silently (background-return
+    /// silence reported 2026-12-30).
+    static func activatePlaybackAudioSessionWithRetries() {
+        activatePlaybackAudioSession()
+        for delay in [0.5, 1.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                activatePlaybackAudioSession()
+            }
+        }
     }
 
     /// Without this the app inherits the ambient audio session, which

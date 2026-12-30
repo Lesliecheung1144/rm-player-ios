@@ -51,6 +51,9 @@ final class GameViewController: UIViewController,
         NotificationCenter.default.addObserver(
             self, selector: #selector(appWillResignActive),
             name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification, object: nil)
         buildImportView()
         buildMenuButton()
         buildVirtualKeys()
@@ -213,7 +216,40 @@ final class GameViewController: UIViewController,
       document.addEventListener('dblclick', function(e) { e.preventDefault(); });
 
       var __rmUnlockedOnce = false;
-      function unlockAudio() {
+      // Foreground return: iOS interrupts/suspends the WebAudio
+      // context when the app leaves the foreground, and MV may
+      // have stopped BGM while hidden. Touch-only unlock is not
+      // enough (the first touch may be a menu tap whose SE is
+      // already lost, and replay only fired when a context was
+      // stuck at that exact moment), so resume + replay on every
+      // visibility/pageshow/focus return and log each transition.
+      function resumeAudio(reason) {
+        if (window.__rmDiag) {
+          window.__rmDiag('audio resume (' + reason + '): states=' +
+            (window.__rmAudioContexts || []).map(function(c) {
+              return c.state;
+            }).join(','));
+        }
+        unlockAudio(true);
+      }
+      window.__rmResumeAudio = resumeAudio;
+      document.addEventListener('visibilitychange', function() {
+        if (document.visibilityState === 'visible') {
+          resumeAudio('visibilitychange');
+        } else if (window.__rmDiag) {
+          window.__rmDiag('audio: page hidden, states=' +
+            (window.__rmAudioContexts || []).map(function(c) {
+              return c.state;
+            }).join(','));
+        }
+      });
+      window.addEventListener('pageshow', function() {
+        resumeAudio('pageshow');
+      });
+      window.addEventListener('focus', function() {
+        resumeAudio('focus');
+      });
+      function unlockAudio(forceReplay) {
         var contexts = [];
         try {
           (window.__rmAudioContexts || []).forEach(function(c) {
@@ -233,7 +269,11 @@ final class GameViewController: UIViewController,
                 window.__rmDiag('unlock: ctx state=' + ctx.state + ', resuming');
               }
               var p = ctx.resume();
-              if (p && p.catch) p.catch(function() {});
+              if (p && p.then) p.then(function() {
+                if (window.__rmDiag) window.__rmDiag('unlock: resume ok, state=' + ctx.state);
+              }, function(e) {
+                if (window.__rmDiag) window.__rmDiag('unlock: resume FAIL ' + e, 'error');
+              });
             }
             // Classic iOS unlock kick: play a silent buffer in the
             // gesture handler so the context really starts.
@@ -249,7 +289,7 @@ final class GameViewController: UIViewController,
         // BGM/BGS that tried to start while locked may never sound;
         // ask the engine to replay the current tracks (MV and MZ
         // both have replayBgm/replayBgs; guarded for plugins).
-        if (wasStuck) {
+        if (wasStuck || forceReplay) {
           setTimeout(function() {
             try {
               var am = window.AudioManager;
@@ -765,6 +805,23 @@ final class GameViewController: UIViewController,
             "window.webkit && window.webkit.messageHandlers.rmCopyLog" +
             ".postMessage(window.__rmDiagExport ? window.__rmDiagExport() : '');",
             completionHandler: nil)
+    }
+
+    @objc private func appDidBecomeActive() {
+        // Native session re-activation lives in AppDelegate; here we
+        // nudge JS to resume WebAudio contexts + replay BGM/BGS.
+        // Slight delay lets the native session settle first; a
+        // second nudge covers slow hand-back. Save flush on resign
+        // does not touch audio (checked: only __rmSaveFlush).
+        for delay in [0.2, 1.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                [weak self] in
+                self?.webView?.evaluateJavaScript(
+                    "window.__rmResumeAudio && " +
+                    "window.__rmResumeAudio('native-didBecomeActive');",
+                    completionHandler: nil)
+            }
+        }
     }
 
     @objc private func appWillResignActive() {

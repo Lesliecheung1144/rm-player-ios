@@ -258,9 +258,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.5 build 6 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.5;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 6;") == 2)
+    check("version 1.6 build 7 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.6;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 7;") == 2)
     check("SaveBridge registered in project (4 refs)",
           pbx.count("SaveBridge.swift") >= 4)
     app_delegate = open(os.path.join(os.path.dirname(swift_path),
@@ -269,6 +269,13 @@ def main():
     check("playback audio session (silent-switch proof)",
           "setCategory(.playback" in app_delegate
           and "setActive(true)" in app_delegate)
+    check("foreground audio recovery: notifications + interruption + retries",
+          "didBecomeActiveNotification" in app_delegate
+          and "interruptionNotification" in app_delegate
+          and "shouldResume" in app_delegate
+          and "activatePlaybackAudioSessionWithRetries" in app_delegate
+          and "appDidBecomeActive" in swift
+          and "__rmResumeAudio" in swift)
     handler = open(os.path.join(os.path.dirname(swift_path),
                                 "GameSchemeHandler.swift"),
                    encoding="utf-8").read()
@@ -609,6 +616,13 @@ eval(bootstrap);
   (docListeners['touchstart'] || []).forEach(f => f());
   await new Promise(r => setTimeout(r, 90));
   out.ctxState = ctx.state; out.kicked = !!global.__kicked; out.replayed = replayed;
+  // Simulate background -> foreground: iOS interrupts the context,
+  // visibilitychange visible must resume + replay without a touch.
+  ctx.state = 'interrupted'; replayed = false;
+  global.document.visibilityState = 'visible';
+  (docListeners['visibilitychange'] || []).forEach(f => f());
+  await new Promise(r => setTimeout(r, 90));
+  out.fgState = ctx.state; out.fgReplayed = replayed;
   out.registered = (global.__rmAudioContexts || []).length;
   const log = global.__rmDiagLog;
   out.msgs = log.map(e => e.msg);
@@ -660,6 +674,9 @@ eval(bootstrap);
             check("unlock resumes interrupted ctx", r["ctxState"] == "running")
             check("unlock silent-buffer kick", r["kicked"])
             check("unlock replays BGM", r["replayed"])
+            check("foreground return resumes ctx + replays BGM (no touch)",
+                  r["fgState"] == "running" and r["fgReplayed"]
+                  and "audio resume (visibilitychange)" in msgs)
             check("overlay shown with <=15 lines",
                   r["overlayFound"] and 0 < r["overlayLines"] <= 15)
             check("overlay colors error/warn/info",
