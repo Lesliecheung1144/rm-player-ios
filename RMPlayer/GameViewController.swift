@@ -17,6 +17,10 @@ final class GameViewController: UIViewController,
     private var lastCandidate: GameCandidate?
     private var lastPickedFolder: URL?
     private var saveStore: SaveStore?
+    private var previousTerminationReason = "unknown"
+    private var nativeDiagnostics: [String] = []
+    private var audioRecoverySequence = 0
+    private var webContentTerminationCount = 0
 
     private var virtualKeysEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "virtualKeysEnabled") }
@@ -60,6 +64,15 @@ final class GameViewController: UIViewController,
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        // Capture how the previous run ended, then mark this run
+        // "unknown" while it is alive: a normal app termination
+        // overwrites it with "normal" (AppDelegate), a WebContent
+        // kill overwrites it with "webcontent-killed" below, and
+        // anything else (system kills the whole app) stays unknown.
+        previousTerminationReason =
+            UserDefaults.standard.string(forKey: "lastTerminationReason")
+            ?? "unknown"
+        UserDefaults.standard.set("unknown", forKey: "lastTerminationReason")
         buildWebView()
         NotificationCenter.default.addObserver(
             self, selector: #selector(appWillResignActive),
@@ -160,9 +173,19 @@ final class GameViewController: UIViewController,
                              forMainFrameOnly: true))
         }
         controller.addUserScript(
-            WKUserScript(source: Self.bootstrapJS(fps: fpsEnabled,
-                                                  lowRes: lowResEnabled,
-                                                  diag: diagEnabled),
+            WKUserScript(source: Self.bootstrapJS(
+                              fps: fpsEnabled,
+                              lowRes: lowResEnabled,
+                              diag: diagEnabled,
+                              physicalMemoryMB: Int(
+                                  ProcessInfo.processInfo.physicalMemory
+                                  / 1_048_576),
+                              imageFileCount: lastCandidate?
+                                  .subdirCounts["img"]
+                                  ?? UserDefaults.standard.integer(
+                                      forKey: "lastImageFileCount"),
+                              previousTermination:
+                                  previousTerminationReason),
                          injectionTime: .atDocumentStart,
                          forMainFrameOnly: true))
         // Shell cheat menu overlay: defines __rmOpenCheatMenu only;
@@ -176,12 +199,24 @@ final class GameViewController: UIViewController,
     /// Injected before game scripts run: low-res DPR clamp, viewport/
     /// scroll locks, audio unlock on first touch, MZ/MV focus patch,
     /// virtual-key bridge, FPS overlay.
-    private static func bootstrapJS(fps: Bool, lowRes: Bool, diag: Bool) -> String {
+    private static func bootstrapJS(fps: Bool, lowRes: Bool, diag: Bool,
+                                    physicalMemoryMB: Int,
+                                    imageFileCount: Int,
+                                    previousTermination: String) -> String {
         """
     (function() {
       var __rmFpsDefault = \(fps ? "true" : "false");
       var __rmLowRes = \(lowRes ? "true" : "false");
       var __rmDiagDefault = \(diag ? "true" : "false");
+      var __rmPhysicalMemoryMB = \(physicalMemoryMB);
+      var __rmImageFileCount = \(imageFileCount);
+      var __rmPreviousTermination = "\(previousTermination)";
+      if (window.__rmDiag) {
+        window.__rmDiag('shell: previous termination=' +
+          __rmPreviousTermination + ' physicalMemoryMB=' +
+          __rmPhysicalMemoryMB + ' imgFiles=' + __rmImageFileCount +
+          ' lowRes=' + __rmLowRes);
+      }
 
       // Low-res mode: clamp devicePixelRatio to 1 before any game
       // script reads it, so canvas backing stores stay at logical
@@ -582,8 +617,29 @@ final class GameViewController: UIViewController,
           }
         });
       }
-      function resumeAudio(reason) {
+      function resumeAudio(reason, seq) {
+        // First line, unconditional: device log 2026-12-30 (v1.10)
+        // showed native triggers with NO JS resume lines at all
+        // after a long background stay, so entry itself must be
+        // visible before startup-grace/dedupe can skip anything.
+        __rmDiagLog('audio resume enter' +
+          (seq ? ' #' + seq : '') + ' reason=' + reason +
+          ' states=' + __rmCollectContexts().map(function(c) {
+            return c.state + '@' + (c.sampleRate || '?');
+          }).join(',') + ' active=' + __rmRecoveryActive +
+          ' ageMs=' + (__rmRecoveryActive
+            ? (Date.now() - __rmRecoveryStartedAt) : 0) +
+          ' needsReplay=' + __rmAudioNeedsReplay);
         var manual = String(reason).indexOf('manual') === 0;
+        if (manual && __rmRecoveryActive) {
+          // Manual recovery forcibly resets a possibly wedged
+          // state machine instead of queueing behind it.
+          __rmDiagLog('audio: manual recovery resetting state ' +
+            'machine (was active ' +
+            (Date.now() - __rmRecoveryStartedAt) + 'ms)', 'warn');
+          __rmRecoveryGen++;
+          __rmRecoveryActive = false;
+        }
         // Startup signals (initial pageshow/focus/heartbeat) fire
         // before the engine has a current BGM; recovering then is
         // meaningless noise and can restart the title BGM. Only
@@ -600,11 +656,11 @@ final class GameViewController: UIViewController,
         // after a failed/exhausted recovery: only an in-flight
         // recovery absorbs duplicates (and logs them); manual
         // always supersedes with a fresh generation. A recovery
-        // still "active" after 8s is wedged (e.g. a resume that
+        // still "active" after 4s is wedged (e.g. a resume that
         // never settled, pre-timeout builds) -- a fresh signal
         // supersedes it instead of being deduped into silence.
         if (__rmRecoveryActive && !manual &&
-            Date.now() - __rmRecoveryStartedAt < 8000) {
+            Date.now() - __rmRecoveryStartedAt < 4000) {
           __rmDiagLog('audio resume (' + reason +
             ') skipped duplicate (recovery in flight)');
           return;
@@ -619,13 +675,70 @@ final class GameViewController: UIViewController,
         __rmRecoveryActive = true;
         __rmRecoveryStartedAt = Date.now();
         __rmAudioNeedsReplay = true;
-        __rmDiagLog('audio resume (' + reason + '): states=' +
+        __rmDiagLog('audio resume (' + reason + ')' +
+          (seq ? ' #' + seq : '') + ': states=' +
           __rmCollectContexts().map(function(c) {
             return c.state + '@' + (c.sampleRate || '?');
           }).join(','));
         __rmAttemptResume(gen, 1, false);
+        return 'ack' + (seq ? ' #' + seq : '') + ' ' + reason;
       }
       window.__rmResumeAudio = resumeAudio;
+      // Independent of the recovery state machine: if a context
+      // flips to running on its own (system hand-back at 43.4s in
+      // the v1.10 log, with no JS resume lines) and a replay is
+      // pending, force-restart BGM/BGS directly. Cancelling the
+      // in-flight generation prevents a second restart from the
+      // state machine moments later.
+      function __rmOnContextRunning(ctx) {
+        __rmDiagLog('audio: context running (statechange) ' +
+          'needsReplay=' + __rmAudioNeedsReplay +
+          ' active=' + __rmRecoveryActive);
+        if (!__rmAudioNeedsReplay) return;
+        if (document.visibilityState === 'hidden') return;
+        if (__rmRecoveryActive &&
+            Date.now() - __rmRecoveryStartedAt < 4000) {
+          // A healthy in-flight recovery will restart BGM itself;
+          // restarting here too would double-play/restart it.
+          __rmDiagLog('audio: statechange running, recovery in ' +
+            'flight will restart BGM');
+          return;
+        }
+        __rmAudioNeedsReplay = false;
+        var gen = ++__rmRecoveryGen;
+        __rmRecoveryActive = true;
+        __rmRecoveryStartedAt = Date.now();
+        __rmDiagLog('audio: statechange running -> force ' +
+          'restart BGM/BGS (bypassing recovery state machine)');
+        __rmNotifyNativeActivate();
+        setTimeout(function() {
+          if (gen !== __rmRecoveryGen) return;
+          var didBgm = __rmForceRestartBgm('statechange-running');
+          var didBgs = __rmForceRestartBgs('statechange-running');
+          if (!didBgm && !didBgs) {
+            __rmDiagLog('unlock: replay skipped ' +
+              '(no current Bgm/Bgs in engine)');
+            __rmRecoveryActive = false;
+            return;
+          }
+          __rmVerifyBgm(gen, false);
+        }, 300);
+      }
+      function __rmInstallContextStateHooks() {
+        __rmCollectContexts().forEach(function(ctx) {
+          if (!ctx || ctx.__rmStateHooked ||
+              typeof ctx.addEventListener !== 'function') return;
+          ctx.__rmStateHooked = true;
+          ctx.addEventListener('statechange', function() {
+            if (ctx.state === 'running') __rmOnContextRunning(ctx);
+            else if (ctx.state === 'interrupted' ||
+                     ctx.state === 'suspended') {
+              __rmAudioNeedsReplay = true;
+            }
+          });
+        });
+      }
+      setInterval(__rmInstallContextStateHooks, 500);
       document.addEventListener('visibilitychange', function() {
         if (document.visibilityState === 'visible') {
           resumeAudio('visibilitychange');
@@ -688,6 +801,157 @@ final class GameViewController: UIViewController,
         } catch (e) {}
         if (tries > 200) clearInterval(timer);
       }, 100);
+
+      // ---- Memory guard: bitmap/texture cache caps ----
+      // Device 2026-12-30 (v1.10): a game with ~58k image files
+      // (dynamic scenes are PNG sequences) auto-restarted at a
+      // Now Loading map change -- WebContent was almost certainly
+      // jetsam-killed for memory. MV/MZ ImageCache defaults to
+      // ~10M pixels and Pixi texture GC idles for an hour, so a
+      // sequence-heavy game accumulates decoded bitmaps + GPU
+      // textures until iOS kills the process. Cap both by device
+      // RAM (never raise above the engine default), tighter when
+      // the game ships a huge img/ tree. Low-res stays opt-in;
+      // the shell menu recommends it for image-heavy games.
+      function __rmImageCachePixelLimit() {
+        var mb = __rmPhysicalMemoryMB || 0;
+        var limit = mb <= 3072 ? 4000000
+                  : mb <= 4096 ? 6000000
+                  : mb <= 6144 ? 8000000 : 10000000;
+        if (__rmImageFileCount >= 10000) {
+          limit = Math.min(limit, 6000000);
+        }
+        return limit;
+      }
+      var __rmMemoryGuardApplied = '';
+      function __rmInstallMemoryGuard() {
+        var notes = [];
+        try {
+          var limit = __rmImageCachePixelLimit();
+          var caches = [];
+          if (window.ImageManager) {
+            if (ImageManager._imageCache) {
+              caches.push(['ImageManager._imageCache',
+                           ImageManager._imageCache]);
+            }
+            if (ImageManager._cache &&
+                ImageManager._cache !== ImageManager._imageCache) {
+              caches.push(['ImageManager._cache', ImageManager._cache]);
+            }
+          }
+          if (window.Bitmap && Bitmap._imageCache) {
+            caches.push(['Bitmap._imageCache', Bitmap._imageCache]);
+          }
+          caches.forEach(function(pair) {
+            var cache = pair[1];
+            if (typeof cache.limit === 'number' &&
+                cache.limit > limit) {
+              cache.limit = limit;
+              notes.push(pair[0] + '.limit=' + limit);
+              if (typeof cache._truncateCache === 'function') {
+                try { cache._truncateCache(); } catch (e) {}
+              }
+            } else if (cache.limit === undefined) {
+              cache.limit = limit;
+              notes.push(pair[0] + '.limit=' + limit + ' (was unset)');
+            }
+          });
+          if (window.ImageCache &&
+              typeof ImageCache.limit === 'number' &&
+              ImageCache.limit > limit) {
+            ImageCache.limit = limit;
+            notes.push('ImageCache.limit=' + limit);
+          }
+        } catch (e) {
+          __rmDiagLog('memory: image cache cap FAIL ' + e, 'warn');
+        }
+        try {
+          if (window.PIXI && PIXI.settings) {
+            // Pixi v4/v5: GC_MAX_IDLE is seconds a texture may sit
+            // unused before GC (default 3600). 60s keeps sequence
+            // frames from piling up across scene changes.
+            if (typeof PIXI.settings.GC_MAX_IDLE === 'number' &&
+                PIXI.settings.GC_MAX_IDLE > 60) {
+              PIXI.settings.GC_MAX_IDLE = 60;
+              notes.push('PIXI GC_MAX_IDLE=60');
+            }
+            if (PIXI.settings.GC_MODE !== undefined &&
+                window.PIXI.GC_MODES &&
+                PIXI.GC_MODES.AUTO !== undefined) {
+              PIXI.settings.GC_MODE = PIXI.GC_MODES.AUTO;
+            }
+          }
+          var renderer = (window.Graphics && Graphics._app &&
+                          Graphics._app.renderer) ||
+                         (window.Graphics && Graphics._renderer) || null;
+          var gc = renderer && (renderer.textureGC ||
+                                renderer.textureGarbageCollector);
+          if (gc) {
+            if (typeof gc.maxIdle === 'number' && gc.maxIdle > 60) {
+              gc.maxIdle = 60;
+              notes.push('renderer textureGC.maxIdle=60');
+            }
+            if (typeof gc.checkCountMax === 'number' &&
+                gc.checkCountMax > 600) {
+              gc.checkCountMax = 600;
+              notes.push('renderer textureGC.checkCountMax=600');
+            }
+          }
+        } catch (e) {
+          __rmDiagLog('memory: pixi GC tuning FAIL ' + e, 'warn');
+        }
+        var key = notes.join(', ');
+        if (key && key !== __rmMemoryGuardApplied) {
+          __rmMemoryGuardApplied = key;
+          __rmDiagLog('memory guard: ' + key +
+            ' (RAM ' + __rmPhysicalMemoryMB + 'MB, imgFiles=' +
+            __rmImageFileCount + ')');
+        }
+      }
+      // Native memory warning / manual pressure relief: drop
+      // queued image requests and run texture GC. In-use textures
+      // are untouched (no clearTextureCache), so no black frames.
+      window.__rmClearImageCaches = function(reason) {
+        var did = [];
+        try {
+          if (window.ImageManager &&
+              typeof ImageManager.clearRequest === 'function') {
+            ImageManager.clearRequest();
+            did.push('ImageManager.clearRequest');
+          }
+        } catch (e) {}
+        try {
+          var caches = [];
+          if (window.ImageManager) {
+            if (ImageManager._imageCache) {
+              caches.push(ImageManager._imageCache);
+            }
+            if (ImageManager._cache) caches.push(ImageManager._cache);
+          }
+          caches.forEach(function(cache) {
+            if (cache && typeof cache._truncateCache === 'function') {
+              cache._truncateCache();
+              did.push('imageCache._truncateCache');
+            }
+          });
+        } catch (e) {}
+        try {
+          var renderer = (window.Graphics && Graphics._app &&
+                          Graphics._app.renderer) ||
+                         (window.Graphics && Graphics._renderer) || null;
+          var gc = renderer && (renderer.textureGC ||
+                                renderer.textureGarbageCollector);
+          if (gc && typeof gc.run === 'function') {
+            gc.run();
+            did.push('textureGC.run');
+          }
+        } catch (e) {}
+        __rmDiagLog('memory: clear image caches (' + reason + ') -> ' +
+          (did.length ? did.join(', ') : 'nothing available'),
+          did.length ? 'info' : 'warn');
+        return did.join(',');
+      };
+      setInterval(__rmInstallMemoryGuard, 1000);
 
       // ---- Engine error capture + plugin compat shims ----
       // Device log 2026-12-30 (v1.9): a crash showed only a stack
@@ -1118,6 +1382,8 @@ final class GameViewController: UIViewController,
         UserDefaults.standard.set(
             diagnosticsText(candidate: candidate, picked: picked),
             forKey: "lastDiagnosticsText")
+        UserDefaults.standard.set(candidate.subdirCounts["img"] ?? -1,
+                                  forKey: "lastImageFileCount")
         showDiagnostics(candidate: candidate, picked: picked, canStart: true)
     }
 
@@ -1130,6 +1396,9 @@ final class GameViewController: UIViewController,
         for name in ["js", "data", "img", "audio", "movies"] {
             let count = candidate.subdirCounts[name] ?? -1
             lines.append("\(name)/：\(count < 0 ? "不存在" : "\(count) 个文件\(count >= 20000 ? "（已达统计上限）" : "")")")
+        }
+        if (candidate.subdirCounts["img"] ?? -1) >= 10000 {
+            lines.append("提示：图片文件很多（动态场景序列图），内存压力大；建议在 ☰ 菜单开启低清模式。壳已自动压低贴图缓存上限。")
         }
         if (candidate.subdirCounts["movies"] ?? -1) > 0 {
             lines.append("提示：movies 里的 webm 在 iOS 上可能播不了，mp4(H.264) 才稳。")
@@ -1272,8 +1541,13 @@ final class GameViewController: UIViewController,
         alert.addAction(UIAlertAction(title: "重载游戏…", style: .default) { [weak self] _ in
             self?.confirmReloadGame()
         })
+        let imageCount = lastCandidate?.subdirCounts["img"]
+            ?? UserDefaults.standard.integer(forKey: "lastImageFileCount")
         alert.addAction(UIAlertAction(
-            title: lowResEnabled ? "关闭低清模式" : "开启低清模式",
+            title: lowResEnabled ? "关闭低清模式"
+                : (imageCount >= 10000
+                   ? "开启低清模式（图片很多，建议开启）"
+                   : "开启低清模式"),
             style: .default) { [weak self] _ in
             self?.confirmToggleLowRes()
         })
@@ -1428,19 +1702,88 @@ final class GameViewController: UIViewController,
     /// log. Two nudges (0.2s / 1.2s) cover slow audio hand-back;
     /// JS dedupes bursts. Save flush on resign does not touch
     /// audio (checked: only __rmSaveFlush).
+    private func recordNativeDiagnostic(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        nativeDiagnostics.append("[\(stamp)] \(line)")
+        if nativeDiagnostics.count > 100 {
+            nativeDiagnostics.removeFirst(
+                nativeDiagnostics.count - 100)
+        }
+        NSLog("RMPlayer: \(line)")
+    }
+
     private func scheduleAudioRecovery(reason: String) {
         let sessionOK = AppDelegate.activatePlaybackAudioSession()
         AppDelegate.activatePlaybackAudioSessionWithRetries()
-        for delay in [0.2, 1.2] {
+        audioRecoverySequence += 1
+        let seq = audioRecoverySequence
+        recordNativeDiagnostic(
+            "native trigger #\(seq) \(reason) session=" +
+            "\(sessionOK ? "ok" : "FAIL")")
+        for (index, delay) in [0.2, 1.2].enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 [weak self] in
-                self?.webView?.evaluateJavaScript(
-                    "window.__rmDiag && window.__rmDiag(" +
-                    "'native trigger \(reason) session=" +
+                guard let self = self, let webView = self.webView
+                else { return }
+                // Completion handler is the receipt: device log
+                // 2026-12-30 (v1.10) had native trigger lines with
+                // no JS resume lines, and no way to tell whether
+                // JS never ran or ran and stayed silent. The JS
+                // entry logs unconditionally and returns an ack;
+                // result/error/no-ack are recorded natively and
+                // included in the copied diagnostics log.
+                var completed = false
+                let js = "window.__rmDiag && window.__rmDiag(" +
+                    "'native trigger #\(seq) \(reason) session=" +
                     "\(sessionOK ? "ok" : "FAIL")');" +
-                    "window.__rmResumeAudio && " +
-                    "window.__rmResumeAudio('\(reason)');",
-                    completionHandler: nil)
+                    "(window.__rmResumeAudio ? " +
+                    "window.__rmResumeAudio('\(reason)', \(seq)) " +
+                    ": 'missing __rmResumeAudio');"
+                webView.evaluateJavaScript(js) { [weak self] result, error in
+                    completed = true
+                    if let error = error {
+                        self?.recordNativeDiagnostic(
+                            "audio JS ack #\(seq) nudge \(index + 1) " +
+                            "ERROR \(error.localizedDescription)")
+                    } else {
+                        self?.recordNativeDiagnostic(
+                            "audio JS ack #\(seq) nudge \(index + 1) " +
+                            "result=\(String(describing: result))")
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                    [weak self] in
+                    if !completed {
+                        self?.recordNativeDiagnostic(
+                            "audio JS ack #\(seq) nudge \(index + 1) " +
+                            "NO ACK within 3s (JS hung or WebContent " +
+                            "frozen/killed)")
+                    }
+                }
+            }
+        }
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        recordNativeDiagnostic("didReceiveMemoryWarning")
+        UserDefaults.standard.set(Date().timeIntervalSince1970,
+                                  forKey: "lastMemoryWarningAt")
+        webView?.evaluateJavaScript(
+            "window.__rmDiag && window.__rmDiag(" +
+            "'native memory warning: clearing image caches', 'warn');" +
+            "(window.__rmClearImageCaches ? " +
+            "window.__rmClearImageCaches('memory-warning') " +
+            ": 'missing __rmClearImageCaches');"
+        ) { [weak self] result, error in
+            if let error = error {
+                self?.recordNativeDiagnostic(
+                    "memory-warning JS ERROR " +
+                    "\(error.localizedDescription)")
+            } else {
+                self?.recordNativeDiagnostic(
+                    "memory-warning JS result=" +
+                    "\(String(describing: result))")
             }
         }
     }
@@ -1473,9 +1816,22 @@ final class GameViewController: UIViewController,
             as? String ?? "?"
         let gameInfo = UserDefaults.standard.string(
             forKey: "lastDiagnosticsText") ?? "（无游戏诊断信息）"
+        let terminationText: String
+        switch previousTerminationReason {
+        case "normal": terminationText = "正常退出"
+        case "webcontent-killed":
+            terminationText = "WebContent 进程被系统回收（疑似内存）"
+        default: terminationText = "未知（首次启动/旧版/整 App 被杀）"
+        }
+        let nativeSection = nativeDiagnostics.isEmpty ? ""
+            : "\n---- 原生侧记录 ----\n" +
+              nativeDiagnostics.joined(separator: "\n") + "\n"
         let header = "RM 播放器 v\(version) (\(build)) 诊断日志\n" +
+                     "上次终止原因：\(terminationText)" +
+                     "（\(previousTerminationReason)）\n" +
                      gameInfo + "\n----\n"
-        UIPasteboard.general.string = header + (log.isEmpty ? "（日志为空）" : log)
+        UIPasteboard.general.string = header +
+            (log.isEmpty ? "（日志为空）" : log) + nativeSection
         simpleAlert(title: "已复制诊断日志",
                     message: "完整日志已复制到剪贴板，粘贴发给 Muse 即可。")
     }
@@ -1514,6 +1870,45 @@ final class GameViewController: UIViewController,
             return
         }
         decisionHandler(.allow)
+    }
+
+    /// WebContent process killed (almost always jetsam/memory on
+    /// image-sequence-heavy games at scene changes): record it so
+    /// the next diagnostics header says so, flush native saves,
+    /// auto-reload, and tell the user progress is whatever the
+    /// last save holds. Without this the page silently restarts
+    /// and looks like the game rebooted itself (2026-12-30).
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webContentTerminationCount += 1
+        previousTerminationReason = "webcontent-killed"
+        UserDefaults.standard.set("webcontent-killed",
+                                  forKey: "lastTerminationReason")
+        UserDefaults.standard.set(Date().timeIntervalSince1970,
+                                  forKey: "lastWebContentKilledAt")
+        recordNativeDiagnostic(
+            "webViewWebContentProcessDidTerminate " +
+            "count=\(webContentTerminationCount) (suspected memory)")
+        saveStore?.flush()
+        refreshUserScripts()
+        webView.load(URLRequest(
+            url: GameSchemeHandler.startURL,
+            cachePolicy: .reloadIgnoringLocalCacheData))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            [weak self] in
+            guard let self = self, self.view.window != nil,
+                  self.presentedViewController == nil else { return }
+            let imageCount = self.lastCandidate?.subdirCounts["img"]
+                ?? UserDefaults.standard.integer(
+                    forKey: "lastImageFileCount")
+            let lowResHint = (!self.lowResEnabled && imageCount >= 10000)
+                ? "这款游戏图片很多，建议在 ☰ 菜单开启低清模式降低内存。"
+                : ""
+            self.simpleAlert(
+                title: "已自动恢复",
+                message: "游戏页面刚被系统回收内存，已自动重新加载。" +
+                    "进度以最近一次存档为准，未存档部分可能丢失。" +
+                    lowResHint)
+        }
     }
 }
 

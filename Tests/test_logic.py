@@ -263,7 +263,7 @@ def main():
     swift_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "..", "RMPlayer", "GameViewController.swift")
     swift = open(swift_path, encoding="utf-8").read()
-    m = re.search(r'func bootstrapJS\(fps: Bool, lowRes: Bool, diag: Bool\) -> String \{\s*"""(.*?)"""',
+    m = re.search(r'func bootstrapJS\(fps: Bool, lowRes: Bool, diag: Bool,.*?previousTermination: String\) -> String \{\s*"""(.*?)"""',
                   swift, re.S)
     check("bootstrapJS template found", m is not None)
     check("fps/lowRes persisted keys", '"fpsEnabled"' in swift
@@ -274,9 +274,33 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.10 build 11 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.10;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 11;") == 2)
+    check("version 1.11 build 12 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.11;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 12;") == 2)
+    check("memory: webcontent termination reload + warning + reason",
+          "webViewWebContentProcessDidTerminate" in swift
+          and "webcontent-killed" in swift
+          and "didReceiveMemoryWarning" in swift
+          and "__rmClearImageCaches" in swift
+          and "lastTerminationReason" in swift
+          and "上次终止原因" in swift
+          and "applicationWillTerminate" in open(
+              os.path.join(os.path.dirname(swift_path),
+                           "AppDelegate.swift"), encoding="utf-8").read())
+    check("memory: cache caps + pixi GC + low-res recommendation",
+          "__rmImageCachePixelLimit" in swift
+          and "GC_MAX_IDLE" in swift
+          and "textureGC" in swift
+          and "图片很多，建议开启" in swift
+          and "lastImageFileCount" in swift)
+    check("audio: native ack receipts + numbered triggers",
+          "audio JS ack" in swift
+          and "NO ACK within 3s" in swift
+          and "nativeDiagnostics" in swift
+          and "audio resume enter" in swift
+          and "manual recovery resetting state" in swift
+          and "statechange running -> force" in swift
+          and "4000" in swift)
     check("SaveBridge registered in project (4 refs)",
           pbx.count("SaveBridge.swift") >= 4)
     check("CheatMenuJS registered in project",
@@ -371,7 +395,10 @@ function run(fps, lowRes, withGraphics) {
   const js = template
     .replace('\\(fps ? "true" : "false")', String(fps))
     .replace('\\(lowRes ? "true" : "false")', String(lowRes))
-    .replace('\\(diag ? "true" : "false")', 'false');
+    .replace('\\(diag ? "true" : "false")', 'false')
+    .replace('\\(physicalMemoryMB)', '6144')
+    .replace('\\(imageFileCount)', '58000')
+    .replace('\\(previousTermination)', 'webcontent-killed');
   const listeners = {}, intervals = [];
   let rafCb = null, now = 0;
   const body = { children: [], appendChild(el) { el.parentNode = this; this.children.push(el); },
@@ -624,7 +651,10 @@ const vorbis = fs.readFileSync(process.argv[2], 'utf8');
 const bootstrap = fs.readFileSync(process.argv[3], 'utf8')
   .replace('\\(fps ? "true" : "false")', 'false')
   .replace('\\(lowRes ? "true" : "false")', 'false')
-  .replace('\\(diag ? "true" : "false")', 'true');
+  .replace('\\(diag ? "true" : "false")', 'true')
+  .replace('\\(physicalMemoryMB)', '6144')
+  .replace('\\(imageFileCount)', '58000')
+  .replace('\\(previousTermination)', 'webcontent-killed');
 global.window = globalThis;
 const winListeners = {}, docListeners = {};
 global.addEventListener = (t, f) => { (winListeners[t] = winListeners[t] || []).push(f); };
@@ -832,6 +862,44 @@ eval(bootstrap);
   out.directSave = global.StorageManager.save(1, { a: 1 });
   out.directKeyWritten = typeof lsStore['RPG File1'] === 'string'
     && lsStore['RPG File1'].length > 0;
+  // Memory guard: huge img tree caps cache at 6M px, Pixi GC 60s.
+  let truncated = 0, clearReq = 0, gcRuns = 0;
+  global.ImageManager = {
+    _imageCache: { limit: 10000000,
+                   _truncateCache() { truncated++; } },
+    clearRequest() { clearReq++; } };
+  global.PIXI = { settings: { GC_MAX_IDLE: 3600 },
+                  GC_MODES: { AUTO: 1 } };
+  global.Graphics._renderer = { textureGC: {
+    maxIdle: 3600, checkCountMax: 3600, run() { gcRuns++; } } };
+  intervals.forEach(f => { try { f(); } catch (e) {} });
+  out.imageCacheLimit = global.ImageManager._imageCache.limit;
+  out.pixiGcIdle = global.PIXI.settings.GC_MAX_IDLE;
+  out.textureGcIdle = global.Graphics._renderer.textureGC.maxIdle;
+  out.clearResult = global.__rmClearImageCaches('test');
+  out.clearReq = clearReq; out.gcRuns = gcRuns; out.truncated = truncated;
+  // Statechange running with pending replay force-restarts BGM
+  // even without the recovery state machine running.
+  global.AudioManager._currentBgm = { name: 'Town' };
+  global.AudioManager.playBgm = function(b) { playCount++;
+    bgmPlaying = true; this._currentBgm = b; };
+  playCount = 0;
+  global.document.visibilityState = 'hidden';
+  (docListeners['visibilitychange'] || []).forEach(f => f());
+  global.document.visibilityState = 'visible';
+  ctx.state = 'running';
+  if (ctx._l.statechange) ctx._l.statechange();
+  await new Promise(r => setTimeout(r, 500));
+  out.statechangeRestarted = playCount >= 1;
+  // Manual recovery resets a wedged in-flight recovery.
+  ctx.state = 'interrupted';
+  const hangResume = () => new Promise(() => {});
+  ctx.resume = hangResume;
+  global.__rmResumeAudio('manual-menu', 901);
+  global.__rmResumeAudio('manual-menu', 902);
+  ctx.resume = realResume; ctx.state = 'running';
+  global.__rmResumeAudio('manual-menu', 903);
+  await new Promise(r => setTimeout(r, 500));
   out.registered = (global.__rmAudioContexts || []).length;
   const log = global.__rmDiagLog;
   out.msgs = log.map(e => e.msg);
@@ -940,6 +1008,22 @@ eval(bootstrap);
                   r["directSave"] is True and r["directKeyWritten"]
                   and "StorageManager.save FAIL Error: quota boom" in msgs
                   and "direct save ok key=RPG File1" in msgs)
+            check("memory guard caps image cache + pixi GC (huge img)",
+                  r["imageCacheLimit"] == 6000000
+                  and r["pixiGcIdle"] == 60
+                  and r["textureGcIdle"] == 60
+                  and "memory guard:" in msgs
+                  and "previous termination=webcontent-killed" in msgs)
+            check("clear image caches: request queue + truncate + texture GC",
+                  r["clearReq"] >= 1 and r["gcRuns"] >= 1
+                  and r["truncated"] >= 1
+                  and "clear image caches (test)" in msgs)
+            check("statechange running force-restarts pending BGM",
+                  r["statechangeRestarted"]
+                  and "statechange running -> force" in msgs)
+            check("audio entry logged unconditionally + manual resets wedged",
+                  "audio resume enter #901 reason=manual-menu" in msgs
+                  and "manual recovery resetting state" in msgs)
             check("replay skipped logged when no current Bgm",
                   "replay skipped (no current Bgm/Bgs" in msgs
                   and "force restart BGM name=Town" in msgs
@@ -955,11 +1039,11 @@ eval(bootstrap);
             check("overlay shown with <=15 lines",
                   r["overlayFound"] and 0 < r["overlayLines"] <= 15)
             # Overlay shows only the last 15 entries; with the extra
-            # audio-recovery logs the early warn may scroll out, so
-            # assert error/info colors rendered + warn mapping exists.
+            # audio/memory logs early error/warn may scroll out, so
+            # assert info rendered + all three color mappings exist.
             check("overlay colors error/warn/info",
-                  "#ff6b6b" in r["overlayHTML"]
-                  and "#ffffff" in r["overlayHTML"]
+                  "#ffffff" in r["overlayHTML"]
+                  and "#ff6b6b" in swift
                   and "#ffd93d" in swift)
             check("overlay toggle off hides", r["overlayHidden"])
             check("export assembles timestamped lines",

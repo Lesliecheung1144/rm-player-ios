@@ -49,6 +49,14 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         return true
     }
 
+    func applicationWillTerminate(_ application: UIApplication) {
+        // Distinguish a normal quit from a system kill in the next
+        // diagnostics header (GameViewController resets this to
+        // "unknown" while running; WebContent kills overwrite it).
+        UserDefaults.standard.set("normal",
+                                  forKey: "lastTerminationReason")
+    }
+
     func applicationDidBecomeActive(_ application: UIApplication) {
         // Re-assert after interruptions (calls, other apps' audio).
         Self.activatePlaybackAudioSessionWithRetries()
