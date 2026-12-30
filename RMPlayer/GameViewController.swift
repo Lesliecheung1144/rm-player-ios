@@ -1498,8 +1498,10 @@ final class GameViewController: UIViewController,
       // Device 2026-12-30 (v1.10): a game with ~58k image files
       // (dynamic scenes are PNG sequences) auto-restarted at a
       // Now Loading map change -- WebContent was almost certainly
-      // jetsam-killed for memory. MV/MZ ImageCache defaults to
-      // ~10M pixels and Pixi texture GC idles for an hour, so a
+      // jetsam-killed for memory. MV's CacheMap image cache
+      // defaults to ~10M pixels (MZ has no pixel cap at all:
+      // its _cache is a plain dict, see __rmIsCacheMap) and
+      // Pixi texture GC idles for an hour, so a
       // sequence-heavy game accumulates decoded bitmaps + GPU
       // textures until iOS kills the process. Cap both by device
       // RAM (never raise above the engine default), tighter when
@@ -1601,27 +1603,71 @@ final class GameViewController: UIViewController,
           }
         } catch (e) {}
       }
+      // MV vs MZ image cache shapes differ (device v1.23):
+      // MV ImageManager._imageCache is a CacheMap object
+      // (_items dict + _lastAccessedItems + numeric limit +
+      // _truncateCache). MZ ImageManager._cache is a PLAIN
+      // dictionary url -> Bitmap, and MZ ImageManager.isReady()
+      // walks Object.values(_cache) calling bitmap.isError()
+      // on every entry. Writing limit=8000000 into that dict
+      // (as this guard did up to v1.23) makes the engine call
+      // isError() on a number and crash at the title. So: only
+      // objects with real CacheMap features may receive a
+      // limit; a numeric limit ALONE does not qualify (it may
+      // be our own earlier pollution), and a polluted numeric
+      // limit on a plain dict is deleted, never honoured.
+      function __rmIsCacheMap(cache) {
+        return !!cache &&
+          (typeof cache === 'object' ||
+           typeof cache === 'function') &&
+          (typeof cache._truncateCache === 'function' ||
+           (cache._items && typeof cache._items === 'object') ||
+           Array.isArray(cache._lastAccessedItems));
+      }
+      function __rmCollectImageCaches() {
+        var pairs = [];
+        function add(name, cache) {
+          if (!cache) return;
+          for (var i = 0; i < pairs.length; i++) {
+            if (pairs[i][1] === cache) return;
+          }
+          pairs.push([name, cache]);
+        }
+        if (window.ImageManager) {
+          add('ImageManager._imageCache',
+              ImageManager._imageCache);
+          add('ImageManager._cache', ImageManager._cache);
+        }
+        if (window.Bitmap) {
+          add('Bitmap._imageCache', Bitmap._imageCache);
+        }
+        return pairs;
+      }
+      // Remove a numeric limit an older shell wrote into a
+      // plain url->Bitmap dict. Returns a note or null.
+      function __rmCleanPlainCacheDict(pair) {
+        var cache = pair[1];
+        if (!__rmIsCacheMap(cache) &&
+            Object.prototype.hasOwnProperty.call(cache, 'limit') &&
+            typeof cache.limit === 'number') {
+          delete cache.limit;
+          return 'removed polluted limit from plain dict ' +
+            pair[0];
+        }
+        return null;
+      }
       var __rmMemoryGuardApplied = '';
       function __rmInstallMemoryGuard() {
         var notes = [];
         try {
           var limit = __rmImageCachePixelLimit();
-          var caches = [];
-          if (window.ImageManager) {
-            if (ImageManager._imageCache) {
-              caches.push(['ImageManager._imageCache',
-                           ImageManager._imageCache]);
-            }
-            if (ImageManager._cache &&
-                ImageManager._cache !== ImageManager._imageCache) {
-              caches.push(['ImageManager._cache', ImageManager._cache]);
-            }
-          }
-          if (window.Bitmap && Bitmap._imageCache) {
-            caches.push(['Bitmap._imageCache', Bitmap._imageCache]);
-          }
-          caches.forEach(function(pair) {
+          __rmCollectImageCaches().forEach(function(pair) {
             var cache = pair[1];
+            if (!__rmIsCacheMap(cache)) {
+              var cleaned = __rmCleanPlainCacheDict(pair);
+              if (cleaned) notes.push(cleaned);
+              return;
+            }
             if (typeof cache.limit === 'number' &&
                 cache.limit > limit) {
               cache.limit = limit;
@@ -1630,6 +1676,8 @@ final class GameViewController: UIViewController,
                 try { cache._truncateCache(); } catch (e) {}
               }
             } else if (cache.limit === undefined) {
+              // Safe here only because CacheMap features were
+              // verified above; a plain dict never reaches this.
               cache.limit = limit;
               notes.push(pair[0] + '.limit=' + limit + ' (was unset)');
             }
@@ -1705,15 +1753,16 @@ final class GameViewController: UIViewController,
           }
         } catch (e) {}
         try {
-          var caches = [];
-          if (window.ImageManager) {
-            if (ImageManager._imageCache) {
-              caches.push(ImageManager._imageCache);
+          __rmCollectImageCaches().forEach(function(pair) {
+            var cache = pair[1];
+            if (!__rmIsCacheMap(cache)) {
+              // Plain MZ dict: nothing to truncate, but do
+              // scrub any polluted limit before the engine
+              // walks the dict (see __rmIsCacheMap note).
+              var cleaned = __rmCleanPlainCacheDict(pair);
+              if (cleaned) did.push(cleaned);
+              return;
             }
-            if (ImageManager._cache) caches.push(ImageManager._cache);
-          }
-          caches.forEach(function(cache) {
-            if (!cache) return;
             // Gentle: truncate only down to the cap, never zero
             // it. Zeroing evicted current-scene textures too and
             // left black/tiled frames (device v1.15). LRU order
@@ -1759,29 +1808,26 @@ final class GameViewController: UIViewController,
       function __rmSetImageCacheLimit(limit, reason) {
         var did = [];
         try {
-          var caches = [];
-          if (window.ImageManager) {
-            if (ImageManager._imageCache) {
-              caches.push(ImageManager._imageCache);
+          __rmCollectImageCaches().forEach(function(pair) {
+            var cache = pair[1];
+            if (!__rmIsCacheMap(cache)) {
+              // Plain MZ url->Bitmap dict: setting limit here
+              // is exactly the v1.23 title crash. Scrub any
+              // earlier pollution instead, set nothing.
+              var cleaned = __rmCleanPlainCacheDict(pair);
+              if (cleaned) did.push(cleaned);
+              return;
             }
-            if (ImageManager._cache &&
-                ImageManager._cache !== ImageManager._imageCache) {
-              caches.push(ImageManager._cache);
-            }
-          }
-          if (window.Bitmap && Bitmap._imageCache &&
-              caches.indexOf(Bitmap._imageCache) < 0) {
-            caches.push(Bitmap._imageCache);
-          }
-          caches.forEach(function(cache) {
-            if (!cache) return;
             cache.limit = limit;
             if (typeof cache._truncateCache === 'function') {
               try { cache._truncateCache(); } catch (e) {}
             }
-            did.push('cache.limit=' + limit);
+            did.push(pair[0] + '.limit=' + limit);
           });
-          if (window.ImageCache) {
+          // MV-only static; only lower it when it already
+          // exists as a number, never create the property.
+          if (window.ImageCache &&
+              typeof ImageCache.limit === 'number') {
             ImageCache.limit = limit;
             did.push('ImageCache.limit=' + limit);
           }
@@ -1881,7 +1927,9 @@ final class GameViewController: UIViewController,
         var freed = 0;
         try {
           var am = window.AudioManager;
-          if (am && am._staticBuffers) {
+          // _staticBuffers is an MV/MZ array when present;
+          // never assume the shape on other engines/plugins.
+          if (am && Array.isArray(am._staticBuffers)) {
             am._staticBuffers.forEach(function(buf) {
               try {
                 if (buf && buf !== am._bgmBuffer &&

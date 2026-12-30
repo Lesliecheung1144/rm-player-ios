@@ -294,9 +294,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.23 build 24 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.23;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 24;") == 2)
+    check("version 1.24 build 25 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.24;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 25;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -1706,6 +1706,134 @@ console.log(JSON.stringify(out));
         check("v1.23 guard: fallback-supersede marker preserved",
               _r3["fallbackMarkerKept"] is True
               and _r3["am2EmptySkipped"] is True)
+    # v1.24 MZ plain-dict _cache must never receive a numeric
+    # limit (engine walks Object.values calling bitmap.isError);
+    # MV CacheMap cap/truncate must keep working.
+    check("v1.24 memory guard wiring: CacheMap gate + cleanup",
+          "__rmIsCacheMap" in swift
+          and "__rmCleanPlainCacheDict" in swift
+          and "removed polluted limit from plain dict" in swift
+          and "Array.isArray(am._staticBuffers)" in swift)
+    _ms = swift.index("      // ---- Memory guard")
+    _me = swift.index("      // ---- Engine error capture")
+    _mem = swift[_ms:_me]
+    import subprocess as _sp4, tempfile as _tf4
+    _harness4 = r"""
+const fs = require('fs');
+global.window = globalThis;
+const logs = [];
+global.__rmDiagLog = function(m) { logs.push(String(m)); };
+global.__rmPhysicalMemoryMB = 5663;
+global.__rmImageFileCount = 2473;
+global.__rmLowRes = false;
+const intervals = [];
+const realSetInterval = setInterval;
+global.setInterval = function(fn) { intervals.push(fn); return 0; };
+function bmp(err) { return { isError() { return !!err; },
+                             isReady() { return !err; } }; }
+// MZ: plain url->Bitmap dict, already polluted by old shell
+global.ImageManager = { _cache: {
+  'img/title.png': bmp(false), 'img/face.png': bmp(true),
+  limit: 8000000 } };
+delete global.ImageCache; delete global.Bitmap;
+delete global.PIXI; delete global.Graphics;
+eval(fs.readFileSync(process.argv[2], 'utf8'));
+global.setInterval = realSetInterval;
+const out = {};
+intervals.forEach(f => { try { f(); } catch (e) {} });
+out.mzLimitAfterInstall =
+  Object.prototype.hasOwnProperty.call(ImageManager._cache, 'limit');
+out.mzValuesOk = Object.values(ImageManager._cache)
+  .every(b => typeof b.isError === 'function' && !b.isError() === b.isReady());
+out.mzCleanupLogged = logs.some(m =>
+  m.indexOf('removed polluted limit from plain dict ' +
+            'ImageManager._cache') >= 0);
+global.__rmSetImageCacheLimit(750000, 'test-mz');
+out.mzLimitAfterSet =
+  Object.prototype.hasOwnProperty.call(ImageManager._cache, 'limit');
+global.__rmClearImageCaches('memory-warning test');
+out.mzLimitAfterClear =
+  Object.prototype.hasOwnProperty.call(ImageManager._cache, 'limit');
+out.mzBitmapsKept = Object.keys(ImageManager._cache).length;
+// MZ dict that was never polluted stays untouched
+global.ImageManager = { _cache: { 'img/a.png': bmp(false) } };
+intervals.forEach(f => { try { f(); } catch (e) {} });
+global.__rmSetImageCacheLimit(750000, 'test-mz-clean');
+out.mzCleanKeys = Object.keys(ImageManager._cache);
+// MV: real CacheMap keeps cap + truncate, incl. temp tier
+let trunc = 0;
+const cacheMap = { _items: {}, _lastAccessedItems: [],
+  limit: 10000000, _truncateCache() { trunc++; } };
+global.ImageManager = { _imageCache: cacheMap, clearRequest() {} };
+global.ImageCache = { limit: 10000000 };
+intervals.forEach(f => { try { f(); } catch (e) {} });
+out.mvLimitAfterInstall = cacheMap.limit;
+out.mvStaticAfterInstall = ImageCache.limit;
+out.mvTruncAfterInstall = trunc;
+global.__rmSetImageCacheLimit(750000, 'test-mv-temp');
+out.mvLimitTemp = cacheMap.limit;
+out.mvStaticTemp = ImageCache.limit;
+out.mvTruncAfterTemp = trunc;
+global.__rmClearImageCaches('memory-warning test');
+out.mvTruncAfterClear = trunc;
+// CacheMap features without limit: limit may be created there
+const bareMap = { _items: {}, _truncateCache() { trunc++; } };
+global.ImageManager = { _imageCache: bareMap };
+intervals.forEach(f => { try { f(); } catch (e) {} });
+out.bareMapLimit = bareMap.limit;
+// Audit: absent MV statics are never created
+global.ImageCache = {};
+global.PIXI = { settings: {} };
+global.Graphics = { _renderer: { textureGC: {} } };
+global.ImageManager = { _cache: { 'img/a.png': bmp(false) } };
+global.AudioManager = { _staticBuffers: 'not-an-array' };
+intervals.forEach(f => { try { f(); } catch (e) {} });
+global.__rmSetImageCacheLimit(750000, 'test-audit');
+out.auditImageCacheKeys = Object.keys(ImageCache);
+out.auditPixiKeys = Object.keys(PIXI.settings);
+out.auditTextureGcKeys = Object.keys(Graphics._renderer.textureGC);
+out.auditStaticBuffersKept = AudioManager._staticBuffers;
+out.auditClearAudio = global.__rmClearAudioCaches('test');
+console.log(JSON.stringify(out));
+"""
+    with _tf4.TemporaryDirectory() as _td4:
+        _mf = os.path.join(_td4, "memory.js")
+        _hf4 = os.path.join(_td4, "harness.js")
+        open(_mf, "w", encoding="utf-8").write(_mem)
+        open(_hf4, "w", encoding="utf-8").write(_harness4)
+        _proc4 = _sp4.run(["node", _hf4, _mf],
+                           capture_output=True, text=True, timeout=30)
+    check("v1.24 memory-guard harness runs", _proc4.returncode == 0)
+    if _proc4.returncode != 0:
+        print(_proc4.stderr[-2000:])
+    else:
+        _r4 = json.loads(_proc4.stdout.strip().splitlines()[-1])
+        check("v1.24 MZ dict: polluted limit removed, isError walk ok",
+              _r4["mzLimitAfterInstall"] is False
+              and _r4["mzValuesOk"] is True
+              and _r4["mzCleanupLogged"] is True
+              and _r4["mzBitmapsKept"] == 2)
+        check("v1.24 MZ dict: setLimit/clear add no limit key",
+              _r4["mzLimitAfterSet"] is False
+              and _r4["mzLimitAfterClear"] is False
+              and _r4["mzCleanKeys"] == ["img/a.png"])
+        check("v1.24 MV CacheMap: cap lowered + truncate called",
+              _r4["mvLimitAfterInstall"] == 8000000
+              and _r4["mvStaticAfterInstall"] == 8000000
+              and _r4["mvTruncAfterInstall"] >= 1)
+        check("v1.24 MV CacheMap: temp tier + clear truncate kept",
+              _r4["mvLimitTemp"] == 750000
+              and _r4["mvStaticTemp"] == 750000
+              and _r4["mvTruncAfterTemp"] > _r4["mvTruncAfterInstall"]
+              and _r4["mvTruncAfterClear"] > _r4["mvTruncAfterTemp"])
+        check("v1.24 bare CacheMap (features, no limit) gets cap",
+              _r4["bareMapLimit"] == 8000000)
+        check("v1.24 audit: absent MV statics never created",
+              _r4["auditImageCacheKeys"] == []
+              and _r4["auditPixiKeys"] == []
+              and _r4["auditTextureGcKeys"] == []
+              and _r4["auditStaticBuffersKept"] == "not-an-array"
+              and _r4["auditClearAudio"] == 0)
     check("orphaned save recovery: scan, richest, copy not move, meta guard",
           "recoverOrphanedSavesIfEmpty" in save_swift
           and "identity.json" in save_swift
