@@ -51,9 +51,27 @@ final class GameViewController: UIViewController,
         NotificationCenter.default.addObserver(
             self, selector: #selector(appWillResignActive),
             name: UIApplication.willResignActiveNotification, object: nil)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(appDidBecomeActive),
-            name: UIApplication.didBecomeActiveNotification, object: nil)
+        // Multi-path foreground listening: under LiveContainer the
+        // guest's UIApplication notifications may never fire and the
+        // WKWebView may be frozen, so also listen to scene/window
+        // signals. Every trigger is logged into the diagnostics log
+        // (via JS) so a copied log shows which path fired, if any.
+        let foregroundSignals: [(Notification.Name, String)] = [
+            (UIApplication.didBecomeActiveNotification,
+             "native-didBecomeActive"),
+            (UIApplication.willEnterForegroundNotification,
+             "native-willEnterForeground"),
+            (UIScene.didActivateNotification, "native-sceneDidActivate"),
+            (UIScene.willEnterForegroundNotification,
+             "native-sceneWillEnterForeground"),
+            (UIWindow.didBecomeKeyNotification, "native-windowDidBecomeKey"),
+        ]
+        for (name, reason) in foregroundSignals {
+            NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleAudioRecovery(reason: reason)
+            }
+        }
         buildImportView()
         buildMenuButton()
         buildVirtualKeys()
@@ -83,6 +101,11 @@ final class GameViewController: UIViewController,
         // JS -> native bridge for large-capacity saves (localStorage
         // shim backed by per-game native files; see SaveBridge.swift).
         config.userContentController.add(self, name: "rmSave")
+        // JS -> native bridge for audio recovery: JS asks native to
+        // re-activate the AVAudioSession before each resume retry
+        // and again after a successful resume (device hand-back
+        // needs both sides, in order).
+        config.userContentController.add(self, name: "rmAudio")
 
         webView = WKWebView(frame: view.bounds, configuration: config)
         refreshUserScripts()
@@ -216,40 +239,28 @@ final class GameViewController: UIViewController,
       document.addEventListener('dblclick', function(e) { e.preventDefault(); });
 
       var __rmUnlockedOnce = false;
-      // Foreground return: iOS interrupts/suspends the WebAudio
-      // context when the app leaves the foreground, and MV may
-      // have stopped BGM while hidden. Touch-only unlock is not
-      // enough (the first touch may be a menu tap whose SE is
-      // already lost, and replay only fired when a context was
-      // stuck at that exact moment), so resume + replay on every
-      // visibility/pageshow/focus return and log each transition.
-      function resumeAudio(reason) {
-        if (window.__rmDiag) {
-          window.__rmDiag('audio resume (' + reason + '): states=' +
-            (window.__rmAudioContexts || []).map(function(c) {
-              return c.state;
-            }).join(','));
-        }
-        unlockAudio(true);
+      // Foreground audio recovery state machine.
+      // Device log 2026-12-30 (v1.6): on return, resume() failed
+      // with InvalidStateError "Failed to start the audio device"
+      // while iOS had not handed audio back yet; the context then
+      // flipped to running on its own, but replayBgm had already
+      // fired into the dead device and later replays never revived
+      // sound. So: retry resume with backoff (native session
+      // re-activated before each attempt via the rmAudio bridge),
+      // replay ONLY after a successful resume with state=running
+      // (+300ms settle, native session re-activated again), and if
+      // any resume attempt failed along the way, force a full
+      // stop+playBgm restart instead of replayBgm (the old buffer
+      // source may be playing into a dead output route). Finally
+      // verify _bgmBuffer.isPlaying() after 1s and force-restart
+      // once if it is not actually playing.
+      var __rmAudioNeedsReplay = false;
+      var __rmRecoveryGen = 0;
+      var __rmRecoveryActive = false;
+      function __rmDiagLog(msg, level) {
+        if (window.__rmDiag) window.__rmDiag(msg, level);
       }
-      window.__rmResumeAudio = resumeAudio;
-      document.addEventListener('visibilitychange', function() {
-        if (document.visibilityState === 'visible') {
-          resumeAudio('visibilitychange');
-        } else if (window.__rmDiag) {
-          window.__rmDiag('audio: page hidden, states=' +
-            (window.__rmAudioContexts || []).map(function(c) {
-              return c.state;
-            }).join(','));
-        }
-      });
-      window.addEventListener('pageshow', function() {
-        resumeAudio('pageshow');
-      });
-      window.addEventListener('focus', function() {
-        resumeAudio('focus');
-      });
-      function unlockAudio(forceReplay) {
+      function __rmCollectContexts() {
         var contexts = [];
         try {
           (window.__rmAudioContexts || []).forEach(function(c) {
@@ -260,55 +271,291 @@ final class GameViewController: UIViewController,
             contexts.push(WebAudio._context);
           }
         } catch (e) {}
-        var wasStuck = false;
-        contexts.forEach(function(ctx) {
+        return contexts;
+      }
+      function __rmNotifyNativeActivate() {
+        try {
+          if (window.webkit && window.webkit.messageHandlers &&
+              window.webkit.messageHandlers.rmAudio) {
+            window.webkit.messageHandlers.rmAudio.postMessage('activate');
+          }
+        } catch (e) {}
+      }
+      function __rmBgmStalled() {
+        try {
+          var am = window.AudioManager;
+          return !!(am && am._currentBgm && am._currentBgm.name &&
+            am._bgmBuffer &&
+            typeof am._bgmBuffer.isPlaying === 'function' &&
+            !am._bgmBuffer.isPlaying());
+        } catch (e) { return false; }
+      }
+      function __rmForceRestartBgm(why) {
+        try {
+          var am = window.AudioManager;
+          if (!am || !am._currentBgm || !am._currentBgm.name ||
+              typeof am.playBgm !== 'function') {
+            __rmDiagLog('audio: force restart skipped ' +
+              '(no current Bgm) why=' + why, 'warn');
+            return false;
+          }
+          var bgm = {};
+          for (var k in am._currentBgm) bgm[k] = am._currentBgm[k];
+          __rmDiagLog('audio: force restart BGM name=' + bgm.name +
+            ' why=' + why);
+          if (typeof am.stopBgm === 'function') am.stopBgm();
+          am.playBgm(bgm);
+          __rmDiagLog('audio: force restart issued name=' + bgm.name);
+          return true;
+        } catch (e) {
+          __rmDiagLog('audio: force restart FAIL ' + e, 'error');
+          return false;
+        }
+      }
+      function __rmVerifyBgm(gen, alreadyForced) {
+        var delay = (typeof window.__rmVerifyDelayMs === 'number')
+          ? window.__rmVerifyDelayMs : 1000;
+        setTimeout(function() {
+          if (gen !== __rmRecoveryGen) return;
           try {
-            if (ctx.state !== 'running') {
-              wasStuck = true;
-              if (window.__rmDiag) {
-                window.__rmDiag('unlock: ctx state=' + ctx.state + ', resuming');
-              }
-              var p = ctx.resume();
-              if (p && p.then) p.then(function() {
-                if (window.__rmDiag) window.__rmDiag('unlock: resume ok, state=' + ctx.state);
-              }, function(e) {
-                if (window.__rmDiag) window.__rmDiag('unlock: resume FAIL ' + e, 'error');
-              });
+            var am = window.AudioManager;
+            if (!am || !am._currentBgm || !am._currentBgm.name) {
+              __rmDiagLog('audio: verify skipped (no current Bgm)');
+              __rmRecoveryActive = false;
+              return;
             }
-            // Classic iOS unlock kick: play a silent buffer in the
-            // gesture handler so the context really starts.
-            if (!__rmUnlockedOnce && ctx.createBuffer && ctx.createBufferSource) {
+            var playing = null;
+            if (am._bgmBuffer &&
+                typeof am._bgmBuffer.isPlaying === 'function') {
+              playing = !!am._bgmBuffer.isPlaying();
+            }
+            __rmDiagLog('audio: verify BGM name=' +
+              am._currentBgm.name + ' isPlaying=' + playing);
+            if (playing === false && !alreadyForced) {
+              if (__rmForceRestartBgm('verify-not-playing')) {
+                __rmVerifyBgm(gen, true);
+                return;
+              }
+            }
+            if (playing === false && alreadyForced) {
+              __rmDiagLog('audio: BGM still not playing after ' +
+                'force restart', 'error');
+            }
+          } catch (e) {
+            __rmDiagLog('audio: verify FAIL ' + e, 'error');
+          }
+          __rmRecoveryActive = false;
+        }, delay);
+      }
+      function __rmScheduleReplay(gen, hadResumeFailure) {
+        // Native session once more after JS resume succeeded:
+        // output routing may only settle after both sides agree.
+        __rmNotifyNativeActivate();
+        var delay = (typeof window.__rmReplayDelayMs === 'number')
+          ? window.__rmReplayDelayMs : 300;
+        __rmDiagLog('audio: resume ok, replay in ' + delay + 'ms' +
+          (hadResumeFailure ? ' (force restart: earlier resume failed)' : ''));
+        setTimeout(function() {
+          if (gen !== __rmRecoveryGen) return;
+          var forced = false;
+          try {
+            var am = window.AudioManager;
+            var did = false;
+            if (am && am._currentBgm && am._currentBgm.name) {
+              if (hadResumeFailure) {
+                forced = __rmForceRestartBgm('resume-had-failed');
+                did = forced;
+              } else if (typeof am.replayBgm === 'function') {
+                __rmDiagLog('unlock: replayBgm name=' +
+                  am._currentBgm.name);
+                am.replayBgm();
+                did = true;
+              }
+            }
+            if (am && am._currentBgs && am._currentBgs.name &&
+                typeof am.replayBgs === 'function') {
+              am.replayBgs();
+              did = true;
+            }
+            if (!did) {
+              __rmDiagLog('unlock: replay skipped ' +
+                '(no current Bgm/Bgs in engine)');
+              __rmRecoveryActive = false;
+              return;
+            }
+          } catch (e) {
+            __rmDiagLog('unlock: replay FAIL ' + e, 'error');
+          }
+          __rmAudioNeedsReplay = false;
+          __rmVerifyBgm(gen, forced);
+        }, delay);
+      }
+      function __rmAttemptResume(gen, attempt, hadFailure) {
+        if (gen !== __rmRecoveryGen) return;
+        if (document.visibilityState === 'hidden') {
+          __rmDiagLog('audio: recovery paused (page hidden) ' +
+            'attempt=' + attempt);
+          __rmAudioNeedsReplay = true;
+          __rmRecoveryActive = false;
+          return;
+        }
+        var contexts = __rmCollectContexts();
+        var closed = contexts.filter(function(c) {
+          return c.state === 'closed';
+        });
+        if (closed.length) {
+          __rmDiagLog('audio: ctx CLOSED, cannot revive; ' +
+            'use menu reload', 'error');
+          __rmRecoveryActive = false;
+          return;
+        }
+        contexts.forEach(function(ctx) {
+          if (ctx.sampleRate && (ctx.sampleRate < 8000 ||
+              ctx.sampleRate > 192000)) {
+            __rmDiagLog('audio: ctx sampleRate abnormal=' +
+              ctx.sampleRate, 'warn');
+          }
+          if (!__rmUnlockedOnce && ctx.createBuffer &&
+              ctx.createBufferSource) {
+            try {
               var src = ctx.createBufferSource();
               src.buffer = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
               src.connect(ctx.destination);
               src.start(0);
-            }
-          } catch (e) {}
+            } catch (e) {}
+          }
         });
         if (contexts.length) __rmUnlockedOnce = true;
-        // BGM/BGS that tried to start while locked may never sound;
-        // ask the engine to replay the current tracks (MV and MZ
-        // both have replayBgm/replayBgs; guarded for plugins).
-        if (wasStuck || forceReplay) {
+        var stuck = contexts.filter(function(c) {
+          return c.state !== 'running';
+        });
+        if (!stuck.length) {
+          __rmDiagLog('audio: resume attempt ' + attempt +
+            ' ok (already running)');
+          __rmScheduleReplay(gen, hadFailure);
+          return;
+        }
+        // Native session first, then JS resume: device hand-back
+        // needs both, in this order, on every attempt.
+        __rmNotifyNativeActivate();
+        __rmDiagLog('audio: resume attempt ' + attempt +
+          ' states=' + stuck.map(function(c) {
+            return c.state + '@' + (c.sampleRate || '?');
+          }).join(','));
+        var pending = stuck.length;
+        var failed = null;
+        function done(err) {
+          if (err && !failed) failed = err;
+          if (--pending > 0) return;
+          if (gen !== __rmRecoveryGen) return;
+          var stillStuck = __rmCollectContexts().filter(function(c) {
+            return c.state !== 'running' && c.state !== 'closed';
+          });
+          if (!failed && !stillStuck.length) {
+            __rmDiagLog('audio: resume attempt ' + attempt +
+              ' ok, state=running');
+            __rmScheduleReplay(gen, hadFailure);
+            return;
+          }
+          __rmDiagLog('audio: resume attempt ' + attempt + ' FAIL ' +
+            (failed || ('still ' + stillStuck.map(function(c) {
+              return c.state;
+            }).join(','))), 'error');
+          var delays = (window.__rmAudioRetryDelays &&
+              window.__rmAudioRetryDelays.length)
+            ? window.__rmAudioRetryDelays : [300, 800, 1500, 1500];
+          if (attempt > delays.length) {
+            __rmDiagLog('audio: resume retries exhausted after ' +
+              attempt + ' attempts; use menu 恢复声音/重载游戏',
+              'error');
+            __rmAudioNeedsReplay = true;
+            __rmRecoveryActive = false;
+            return;
+          }
+          var wait = delays[attempt - 1];
+          __rmDiagLog('audio: resume retry ' + (attempt + 1) +
+            ' in ' + wait + 'ms');
           setTimeout(function() {
-            try {
-              var am = window.AudioManager;
-              if (am && am._currentBgm && am._currentBgm.name &&
-                  typeof am.replayBgm === 'function') {
-                if (window.__rmDiag) window.__rmDiag('unlock: replayBgm');
-                am.replayBgm();
-              }
-              if (am && am._currentBgs && am._currentBgs.name &&
-                  typeof am.replayBgs === 'function') {
-                am.replayBgs();
-              }
-            } catch (e) {}
-          }, 50);
+            __rmAttemptResume(gen, attempt + 1, true);
+          }, wait);
+        }
+        stuck.forEach(function(ctx) {
+          try {
+            var p = ctx.resume();
+            if (p && p.then) {
+              p.then(function() { done(null); },
+                     function(e) { done(e); });
+            } else {
+              done(null);
+            }
+          } catch (e) { done(e); }
+        });
+      }
+      function resumeAudio(reason) {
+        var manual = String(reason).indexOf('manual') === 0;
+        // Dedupe bursts, but never swallow a signal that arrives
+        // after a failed/exhausted recovery: only an in-flight
+        // recovery absorbs duplicates (and logs them); manual
+        // always supersedes with a fresh generation.
+        if (__rmRecoveryActive && !manual) {
+          __rmDiagLog('audio resume (' + reason +
+            ') skipped duplicate (recovery in flight)');
+          return;
+        }
+        var gen = ++__rmRecoveryGen;
+        __rmRecoveryActive = true;
+        __rmAudioNeedsReplay = true;
+        __rmDiagLog('audio resume (' + reason + '): states=' +
+          __rmCollectContexts().map(function(c) {
+            return c.state + '@' + (c.sampleRate || '?');
+          }).join(','));
+        __rmAttemptResume(gen, 1, false);
+      }
+      window.__rmResumeAudio = resumeAudio;
+      document.addEventListener('visibilitychange', function() {
+        if (document.visibilityState === 'visible') {
+          resumeAudio('visibilitychange');
+        } else {
+          __rmAudioNeedsReplay = true;
+          __rmDiagLog('audio: page hidden, states=' +
+            __rmCollectContexts().map(function(c) {
+              return c.state;
+            }).join(','));
+        }
+      });
+      // Heartbeat: under LiveContainer the page may be frozen
+      // with no visibility/notification delivery at all. A 1s
+      // timer that wakes up seconds late means we just thawed;
+      // recover immediately. Cheap: one timestamp compare/sec.
+      var __rmHeartbeatLast = Date.now();
+      setInterval(function() {
+        var now = Date.now();
+        var gap = now - __rmHeartbeatLast;
+        __rmHeartbeatLast = now;
+        if (gap > 2500) {
+          resumeAudio('heartbeat-gap-' + gap + 'ms');
+        }
+      }, 1000);
+      window.addEventListener('pageshow', function() {
+        resumeAudio('pageshow');
+      });
+      window.addEventListener('focus', function() {
+        resumeAudio('focus');
+      });
+      function touchUnlock() {
+        // Touch only starts recovery when something is actually
+        // stuck/stalled/pending; a healthy running game must not
+        // replay BGM on every tap.
+        var stuck = __rmCollectContexts().some(function(c) {
+          return c.state !== 'running';
+        });
+        if (stuck || __rmAudioNeedsReplay || __rmBgmStalled()) {
+          resumeAudio('touch');
         }
       }
-      document.addEventListener('touchstart', unlockAudio, true);
-      document.addEventListener('touchend', unlockAudio, true);
-      document.addEventListener('click', unlockAudio, true);
+      document.addEventListener('touchstart', touchUnlock, true);
+      document.addEventListener('touchend', touchUnlock, true);
+      document.addEventListener('click', touchUnlock, true);
 
       // MV/MZ pause when document.hasFocus() is false, which is the
       // initial state inside WKWebView. Treat the game as always active;
@@ -721,6 +968,14 @@ final class GameViewController: UIViewController,
         alert.addAction(UIAlertAction(title: "复制诊断日志", style: .default) { [weak self] _ in
             self?.copyDiagnosticsLog()
         })
+        alert.addAction(UIAlertAction(title: "恢复声音", style: .default) { [weak self] _ in
+            // Manual fallback when automatic foreground recovery
+            // misses: full native session + JS resume/replay flow.
+            self?.scheduleAudioRecovery(reason: "manual-menu")
+        })
+        alert.addAction(UIAlertAction(title: "重载游戏…", style: .default) { [weak self] _ in
+            self?.confirmReloadGame()
+        })
         alert.addAction(UIAlertAction(
             title: lowResEnabled ? "关闭低清模式" : "开启低清模式",
             style: .default) { [weak self] _ in
@@ -771,6 +1026,29 @@ final class GameViewController: UIViewController,
         present(alert, animated: true)
     }
 
+    /// Last resort when an AudioContext is closed (cannot be
+    /// revived in place): reload the page. Saves live in the
+    /// native save bridge / localStorage and survive; only
+    /// unsaved in-game progress is lost.
+    private func confirmReloadGame() {
+        let alert = UIAlertController(
+            title: "重载游戏？",
+            message: "重新加载游戏页面，存档保留，未存档的进度会丢失。声音彻底恢复不了时再用。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "重载", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.webView.evaluateJavaScript(
+                "window.__rmSaveFlush && window.__rmSaveFlush();",
+                completionHandler: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.saveStore?.flush()
+                self?.webView.reload()
+            }
+        })
+        present(alert, animated: true)
+    }
+
     private func confirmClearSaves() {
         let alert = UIAlertController(
             title: "清除存档数据？",
@@ -807,18 +1085,34 @@ final class GameViewController: UIViewController,
             completionHandler: nil)
     }
 
-    @objc private func appDidBecomeActive() {
-        // Native session re-activation lives in AppDelegate; here we
-        // nudge JS to resume WebAudio contexts + replay BGM/BGS.
-        // Slight delay lets the native session settle first; a
-        // second nudge covers slow hand-back. Save flush on resign
-        // does not touch audio (checked: only __rmSaveFlush).
-        for delay in [0.2, 1.0] {
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        scheduleAudioRecovery(reason: "native-viewWillAppear")
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        scheduleAudioRecovery(reason: "native-viewDidAppear")
+    }
+
+    /// Full foreground audio recovery: re-activate the native
+    /// session, then ask JS to resume WebAudio contexts + replay
+    /// BGM/BGS, logging the trigger reason into the diagnostics
+    /// log. Two nudges (0.2s / 1.2s) cover slow audio hand-back;
+    /// JS dedupes bursts. Save flush on resign does not touch
+    /// audio (checked: only __rmSaveFlush).
+    private func scheduleAudioRecovery(reason: String) {
+        let sessionOK = AppDelegate.activatePlaybackAudioSession()
+        AppDelegate.activatePlaybackAudioSessionWithRetries()
+        for delay in [0.2, 1.2] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 [weak self] in
                 self?.webView?.evaluateJavaScript(
+                    "window.__rmDiag && window.__rmDiag(" +
+                    "'native trigger \(reason) session=" +
+                    "\(sessionOK ? "ok" : "FAIL")');" +
                     "window.__rmResumeAudio && " +
-                    "window.__rmResumeAudio('native-didBecomeActive');",
+                    "window.__rmResumeAudio('\(reason)');",
                     completionHandler: nil)
             }
         }
@@ -836,6 +1130,10 @@ final class GameViewController: UIViewController,
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        if message.name == "rmAudio" {
+            AppDelegate.activatePlaybackAudioSession()
+            return
+        }
         if message.name == "rmSave" {
             saveStore?.handle(message: message.body)
             return

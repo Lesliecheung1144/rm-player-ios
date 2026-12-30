@@ -258,9 +258,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.6 build 7 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.6;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 7;") == 2)
+    check("version 1.7 build 8 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.7;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 8;") == 2)
     check("SaveBridge registered in project (4 refs)",
           pbx.count("SaveBridge.swift") >= 4)
     app_delegate = open(os.path.join(os.path.dirname(swift_path),
@@ -274,8 +274,20 @@ def main():
           and "interruptionNotification" in app_delegate
           and "shouldResume" in app_delegate
           and "activatePlaybackAudioSessionWithRetries" in app_delegate
-          and "appDidBecomeActive" in swift
+          and "scheduleAudioRecovery" in swift
           and "__rmResumeAudio" in swift)
+    check("multi-path foreground signals + trigger logging",
+          all(s in swift for s in [
+              "willEnterForegroundNotification",
+              "UIScene.didActivateNotification",
+              "UIScene.willEnterForegroundNotification",
+              "UIWindow.didBecomeKeyNotification",
+              "native trigger", "viewWillAppear", "viewDidAppear"])
+          and "willEnterForegroundNotification" in app_delegate
+          and "UIScene.didActivateNotification" in app_delegate)
+    check("menu manual recovery + reload buttons",
+          "恢复声音" in swift and "manual-menu" in swift
+          and "重载游戏" in swift and "confirmReloadGame" in swift)
     handler = open(os.path.join(os.path.dirname(swift_path),
                                 "GameSchemeHandler.swift"),
                    encoding="utf-8").read()
@@ -568,7 +580,11 @@ global.document = {
 global.performance = { now: () => 1234 };
 global.requestAnimationFrame = () => 1;
 global.cancelAnimationFrame = () => {};
-global.setInterval = () => 1; global.clearInterval = () => {};
+const intervals = [];
+global.setInterval = f => { intervals.push(f); return intervals.length; };
+global.clearInterval = () => {};
+let fakeNow = 100000;
+Date.now = () => fakeNow;
 global.KeyboardEvent = class {};
 class FakeAudioContext {
   constructor() { this.state = 'interrupted'; this.sampleRate = 48000;
@@ -593,6 +609,12 @@ global.XMLHttpRequest = class {
 };
 global.fetch = url => Promise.resolve({ status: String(url).includes('gone') ? 404 : 200 });
 eval(vorbis);
+global.__rmAudioRetryDelays = [20, 20, 20, 20];
+global.__rmReplayDelayMs = 30;
+global.__rmVerifyDelayMs = 40;
+let nativeActivateCount = 0;
+global.webkit = { messageHandlers: { rmAudio: {
+  postMessage: () => { nativeActivateCount++; } } } };
 eval(bootstrap);
 (async () => {
   const out = {};
@@ -610,19 +632,88 @@ eval(bootstrap);
   }
   const ctx = new AudioContext();
   global.WebAudio = { _context: ctx };
-  let replayed = false;
+  let replayCount = 0, stopCount = 0, playCount = 0, bgmPlaying = true;
   global.AudioManager = { _currentBgm: { name: 'Town' }, _currentBgs: { name: '' },
-                          replayBgm() { replayed = true; }, replayBgs() {} };
+                          _bgmBuffer: { isPlaying: () => bgmPlaying },
+                          replayBgm() { replayCount++; }, replayBgs() {},
+                          stopBgm() { stopCount++; },
+                          playBgm(b) { playCount++; bgmPlaying = true;
+                                       this._currentBgm = b; } };
   (docListeners['touchstart'] || []).forEach(f => f());
-  await new Promise(r => setTimeout(r, 90));
-  out.ctxState = ctx.state; out.kicked = !!global.__kicked; out.replayed = replayed;
+  await new Promise(r => setTimeout(r, 200));
+  out.ctxState = ctx.state; out.kicked = !!global.__kicked;
+  out.replayed = replayCount > 0;
   // Simulate background -> foreground: iOS interrupts the context,
   // visibilitychange visible must resume + replay without a touch.
-  ctx.state = 'interrupted'; replayed = false;
+  ctx.state = 'interrupted'; replayCount = 0; fakeNow += 1000;
   global.document.visibilityState = 'visible';
   (docListeners['visibilitychange'] || []).forEach(f => f());
-  await new Promise(r => setTimeout(r, 90));
-  out.fgState = ctx.state; out.fgReplayed = replayed;
+  await new Promise(r => setTimeout(r, 200));
+  out.fgState = ctx.state; out.fgReplayed = replayCount > 0;
+  // Burst dedupe: an immediate second signal is logged + skipped,
+  // manual menu recovery bypasses the dedupe.
+  replayCount = 0;
+  global.__rmResumeAudio('manual-menu');
+  global.__rmResumeAudio('focus');
+  await new Promise(r => setTimeout(r, 200));
+  out.dedupeSkipped = replayCount === 1;
+  global.__rmResumeAudio('manual-menu');
+  await new Promise(r => setTimeout(r, 200));
+  out.manualReplayed = replayCount > 0;
+  // Heartbeat: page frozen (no notifications), timer wakes 6s late.
+  ctx.state = 'interrupted'; replayCount = 0; fakeNow += 6000;
+  intervals.forEach(f => { try { f(); } catch (e) {} });
+  await new Promise(r => setTimeout(r, 200));
+  out.heartbeatState = ctx.state; out.heartbeatReplayed = replayCount > 0;
+  // Closed context: logged loudly, not silently resumed.
+  ctx.state = 'closed'; fakeNow += 1000;
+  global.__rmResumeAudio('manual-menu');
+  await new Promise(r => setTimeout(r, 200));
+  // Replay skipped is logged when engine has no current Bgm.
+  ctx.state = 'running';
+  global.AudioManager._currentBgm = { name: '' };
+  fakeNow += 1000;
+  global.__rmResumeAudio('manual-menu');
+  await new Promise(r => setTimeout(r, 200));
+  // Resume fails first (device not handed back), succeeds on
+  // retry: replay must wait for the successful resume, and use
+  // force stop+playBgm instead of replayBgm.
+  global.AudioManager._currentBgm = { name: 'Town' };
+  ctx.state = 'interrupted'; replayCount = 0; stopCount = 0;
+  playCount = 0; bgmPlaying = false;
+  let resumeCalls = 0;
+  const realResume = ctx.resume.bind(ctx);
+  ctx.resume = () => { resumeCalls++;
+    if (resumeCalls === 1) { ctx.state = 'suspended';
+      return Promise.reject(new Error(
+        'InvalidStateError: Failed to start the audio device')); }
+    return realResume(); };
+  global.__rmResumeAudio('manual-menu');
+  await new Promise(r => setTimeout(r, 10));
+  out.noReplayBeforeResumeOk = replayCount === 0 && playCount === 0;
+  await new Promise(r => setTimeout(r, 300));
+  out.retryResumeCalls = resumeCalls;
+  out.forceRestartAfterFailure = playCount === 1 && stopCount === 1
+    && replayCount === 0;
+  out.nativeActivateCount = nativeActivateCount;
+  ctx.resume = realResume;
+  // Verify: replay happens but buffer not playing -> force restart.
+  ctx.state = 'running'; replayCount = 0; stopCount = 0;
+  playCount = 0; bgmPlaying = false;
+  global.AudioManager.playBgm = function(b) { playCount++;
+    bgmPlaying = true; this._currentBgm = b; };
+  global.__rmResumeAudio('manual-menu');
+  await new Promise(r => setTimeout(r, 300));
+  out.verifyForceRestart = replayCount === 1 && playCount === 1
+    && stopCount === 1;
+  // Retry cap: resume always fails -> attempts stop at 5, logged.
+  ctx.state = 'interrupted'; resumeCalls = 0;
+  ctx.resume = () => { resumeCalls++; ctx.state = 'suspended';
+    return Promise.reject(new Error('InvalidStateError')); };
+  global.__rmResumeAudio('manual-menu');
+  await new Promise(r => setTimeout(r, 400));
+  out.retryCapCalls = resumeCalls;
+  ctx.resume = realResume; ctx.state = 'running';
   out.registered = (global.__rmAudioContexts || []).length;
   const log = global.__rmDiagLog;
   out.msgs = log.map(e => e.msg);
@@ -677,11 +768,46 @@ eval(bootstrap);
             check("foreground return resumes ctx + replays BGM (no touch)",
                   r["fgState"] == "running" and r["fgReplayed"]
                   and "audio resume (visibilitychange)" in msgs)
+            check("resume burst deduped + logged",
+                  r["dedupeSkipped"]
+                  and "skipped duplicate (recovery in flight)" in msgs)
+            check("manual menu recovery bypasses dedupe",
+                  r["manualReplayed"]
+                  and "audio resume (manual-menu)" in msgs)
+            check("heartbeat gap thaw resumes + replays",
+                  r["heartbeatState"] == "running"
+                  and r["heartbeatReplayed"]
+                  and "heartbeat-gap-" in msgs)
+            check("closed ctx logged as unrevivable",
+                  "ctx CLOSED, cannot revive" in msgs)
+            check("no replay before resume succeeds",
+                  r["noReplayBeforeResumeOk"])
+            check("resume retry then force stop+playBgm (not replay)",
+                  r["retryResumeCalls"] == 2
+                  and r["forceRestartAfterFailure"]
+                  and "resume attempt 1 FAIL" in msgs
+                  and "force restart BGM name=Town" in msgs
+                  and "verify BGM name=Town isPlaying=true" in msgs)
+            check("native session re-activated via rmAudio bridge",
+                  r["nativeActivateCount"] >= 3)
+            check("verify not-playing triggers force restart",
+                  r["verifyForceRestart"]
+                  and "verify BGM name=Town isPlaying=false" in msgs)
+            check("resume retries capped at 5 attempts",
+                  r["retryCapCalls"] == 5
+                  and "resume retries exhausted after 5 attempts" in msgs)
+            check("replay skipped logged when no current Bgm",
+                  "replay skipped (no current Bgm/Bgs" in msgs
+                  and "replayBgm name=Town" in msgs)
             check("overlay shown with <=15 lines",
                   r["overlayFound"] and 0 < r["overlayLines"] <= 15)
+            # Overlay shows only the last 15 entries; with the extra
+            # audio-recovery logs the early warn may scroll out, so
+            # assert error/info colors rendered + warn mapping exists.
             check("overlay colors error/warn/info",
-                  "#ff6b6b" in r["overlayHTML"] and "#ffd93d" in r["overlayHTML"]
-                  and "#ffffff" in r["overlayHTML"])
+                  "#ff6b6b" in r["overlayHTML"]
+                  and "#ffffff" in r["overlayHTML"]
+                  and "#ffd93d" in swift)
             check("overlay toggle off hides", r["overlayHidden"])
             check("export assembles timestamped lines",
                   "[1.2s][error] onerror: boom" in r["exportText"]

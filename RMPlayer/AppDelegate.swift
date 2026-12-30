@@ -14,10 +14,18 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // applicationDidBecomeActive; notifications are the
         // dependable foreground signal. Interruption-ended (call /
         // other app audio) likewise needs re-activation.
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.didBecomeActiveNotification,
-            object: nil, queue: .main) { _ in
-            Self.activatePlaybackAudioSessionWithRetries()
+        // Multi-path foreground listening: under LiveContainer the
+        // guest's lifecycle notifications may not all fire, so
+        // subscribe to every plausible foreground signal; duplicate
+        // activations are harmless.
+        for name in [UIApplication.didBecomeActiveNotification,
+                     UIApplication.willEnterForegroundNotification,
+                     UIScene.didActivateNotification,
+                     UIScene.willEnterForegroundNotification] {
+            NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main) { _ in
+                Self.activatePlaybackAudioSessionWithRetries()
+            }
         }
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -64,14 +72,17 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// and "plays" but nothing is audible (suspected cause of the
     /// silent-game report on 2026-12-30). .playback ignores the
     /// silent switch, like a normal game/video app.
-    static func activatePlaybackAudioSession() {
+    @discardableResult
+    static func activatePlaybackAudioSession() -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
+            return true
         } catch {
             // Non-fatal: game still runs, audio may follow silent switch.
             NSLog("RMPlayer: audio session setup failed: \(error)")
+            return false
         }
     }
 
