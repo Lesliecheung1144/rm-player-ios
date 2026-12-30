@@ -274,6 +274,8 @@ final class GameViewController: UIViewController,
       // verify _bgmBuffer.isPlaying() after 1s and force-restart
       // once if it is not actually playing.
       var __rmAudioNeedsReplay = false;
+      var __rmBootAt = Date.now();
+      var __rmWasHidden = false;
       var __rmRecoveryGen = 0;
       var __rmRecoveryActive = false;
       function __rmDiagLog(msg, level) {
@@ -331,6 +333,23 @@ final class GameViewController: UIViewController,
           return false;
         }
       }
+      function __rmForceRestartBgs(why) {
+        try {
+          var am = window.AudioManager;
+          if (!am || !am._currentBgs || !am._currentBgs.name ||
+              typeof am.playBgs !== 'function') return false;
+          var bgs = {};
+          for (var k in am._currentBgs) bgs[k] = am._currentBgs[k];
+          __rmDiagLog('audio: force restart BGS name=' + bgs.name +
+            ' why=' + why);
+          if (typeof am.stopBgs === 'function') am.stopBgs();
+          am.playBgs(bgs);
+          return true;
+        } catch (e) {
+          __rmDiagLog('audio: force restart BGS FAIL ' + e, 'error');
+          return false;
+        }
+      }
       function __rmVerifyBgm(gen, alreadyForced) {
         var delay = (typeof window.__rmVerifyDelayMs === 'number')
           ? window.__rmVerifyDelayMs : 1000;
@@ -367,46 +386,29 @@ final class GameViewController: UIViewController,
         }, delay);
       }
       function __rmScheduleReplay(gen, hadResumeFailure) {
-        // Native session once more after JS resume succeeded:
-        // output routing may only settle after both sides agree.
         __rmNotifyNativeActivate();
         var delay = (typeof window.__rmReplayDelayMs === 'number')
           ? window.__rmReplayDelayMs : 300;
         __rmDiagLog('audio: resume ok, replay in ' + delay + 'ms' +
-          (hadResumeFailure ? ' (force restart: earlier resume failed)' : ''));
+          ' (force restart' +
+          (hadResumeFailure ? ': earlier resume failed' : '') + ')');
         setTimeout(function() {
           if (gen !== __rmRecoveryGen) return;
-          var forced = false;
-          try {
-            var am = window.AudioManager;
-            var did = false;
-            if (am && am._currentBgm && am._currentBgm.name) {
-              if (hadResumeFailure) {
-                forced = __rmForceRestartBgm('resume-had-failed');
-                did = forced;
-              } else if (typeof am.replayBgm === 'function') {
-                __rmDiagLog('unlock: replayBgm name=' +
-                  am._currentBgm.name);
-                am.replayBgm();
-                did = true;
-              }
-            }
-            if (am && am._currentBgs && am._currentBgs.name &&
-                typeof am.replayBgs === 'function') {
-              am.replayBgs();
-              did = true;
-            }
-            if (!did) {
-              __rmDiagLog('unlock: replay skipped ' +
-                '(no current Bgm/Bgs in engine)');
-              __rmRecoveryActive = false;
-              return;
-            }
-          } catch (e) {
-            __rmDiagLog('unlock: replay FAIL ' + e, 'error');
+          // Never call replayBgm/replayBgs: a plugin hook on them
+          // throws (undefined _savedVol_OC, device log 2026-12-30)
+          // and the old buffer may target a dead output route.
+          // Always stop+play the current tracks instead.
+          var didBgm = __rmForceRestartBgm(
+            hadResumeFailure ? 'resume-had-failed' : 'recovery');
+          var didBgs = __rmForceRestartBgs('recovery');
+          if (!didBgm && !didBgs) {
+            __rmDiagLog('unlock: replay skipped ' +
+              '(no current Bgm/Bgs in engine)');
+            __rmRecoveryActive = false;
+            return;
           }
           __rmAudioNeedsReplay = false;
-          __rmVerifyBgm(gen, forced);
+          __rmVerifyBgm(gen, false);
         }, delay);
       }
       function __rmAttemptResume(gen, attempt, hadFailure) {
@@ -512,6 +514,18 @@ final class GameViewController: UIViewController,
       }
       function resumeAudio(reason) {
         var manual = String(reason).indexOf('manual') === 0;
+        // Startup signals (initial pageshow/focus/heartbeat) fire
+        // before the engine has a current BGM; recovering then is
+        // meaningless noise and can restart the title BGM. Only
+        // recover on them after a real hide/thaw, or past grace.
+        var startupSignal = reason === 'pageshow' || reason === 'focus' ||
+          String(reason).indexOf('heartbeat') === 0;
+        if (startupSignal && !__rmWasHidden &&
+            Date.now() - __rmBootAt < 10000) {
+          __rmDiagLog('audio resume (' + reason +
+            ') skipped (startup grace)');
+          return;
+        }
         // Dedupe bursts, but never swallow a signal that arrives
         // after a failed/exhausted recovery: only an in-flight
         // recovery absorbs duplicates (and logs them); manual
@@ -535,6 +549,7 @@ final class GameViewController: UIViewController,
         if (document.visibilityState === 'visible') {
           resumeAudio('visibilitychange');
         } else {
+          __rmWasHidden = true;
           __rmAudioNeedsReplay = true;
           __rmDiagLog('audio: page hidden, states=' +
             __rmCollectContexts().map(function(c) {
@@ -551,7 +566,7 @@ final class GameViewController: UIViewController,
         var now = Date.now();
         var gap = now - __rmHeartbeatLast;
         __rmHeartbeatLast = now;
-        if (gap > 2500) {
+        if (gap > 2500 && Date.now() - __rmBootAt > 10000) {
           resumeAudio('heartbeat-gap-' + gap + 'ms');
         }
       }, 1000);
@@ -704,7 +719,9 @@ final class GameViewController: UIViewController,
 
     private func startGame(root: URL) {
         saveStore = SaveStore(
-            identitySeed: GameStore.shared.identitySeed ?? root.path)
+            identitySeed: GameStore.shared.identitySeed ??
+                (root.deletingLastPathComponent().lastPathComponent +
+                 "|" + root.lastPathComponent))
         schemeHandler.rootURL = root
         schemeHandler.disableCheatMenu = disableCheatMenuEnabled
         importView.isHidden = true
@@ -1124,7 +1141,9 @@ final class GameViewController: UIViewController,
             // reload cannot resurrect cleared saves.
             if let root = self.schemeHandler.rootURL {
                 self.saveStore = SaveStore(
-                    identitySeed: GameStore.shared.identitySeed ?? root.path)
+                    identitySeed: GameStore.shared.identitySeed ??
+                (root.deletingLastPathComponent().lastPathComponent +
+                 "|" + root.lastPathComponent))
             }
             self.refreshUserScripts()
             WKWebsiteDataStore.default().removeData(

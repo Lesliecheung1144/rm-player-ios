@@ -32,6 +32,12 @@ final class SaveStore {
     private static let chunkScriptBytes = 1_500_000
 
     let identity: String
+    let identitySeed: String
+    /// Set when an empty store recovered saves from another
+    /// directory (legacy absolute-path identity): source dir hash
+    /// prefix + recovered key count, surfaced in the diag log.
+    private(set) var recoveredFrom: String?
+    private(set) var recoveredKeys = 0
     private let directory: URL
     private var values: [String: String] = [:]
     private var chunkBuffers: [String: [Int: String]] = [:]
@@ -39,12 +45,86 @@ final class SaveStore {
     private var pendingWrite: DispatchWorkItem?
 
     init(identitySeed: String) {
+        self.identitySeed = identitySeed
         let digest = SHA256.hash(data: Data(identitySeed.utf8))
         identity = digest.map { String(format: "%02x", $0) }.joined()
             .prefix(32).description
         directory = Self.baseDirectory()
             .appendingPathComponent(identity, isDirectory: true)
         load()
+        recoverOrphanedSavesIfEmpty()
+        writeIdentityMeta()
+    }
+
+    private var realKeyCount: Int {
+        values.keys.filter { $0 != Self.migratedMarkerKey }.count
+    }
+
+    /// If this identity's store is empty but another save directory
+    /// holds data, adopt the richest one. This rescues saves made
+    /// under the old absolute-path identity after the seed changed
+    /// to folder-name based (or after re-picking moved the path):
+    /// the game must never silently start from an empty store
+    /// while its saves sit in a sibling directory.
+    /// Guard against stealing another game's saves: directories
+    /// with an identity meta naming a different folder are skipped;
+    /// only legacy directories (no meta, pre-v1.9) or same-folder
+    /// ones are candidates. The source directory is left untouched
+    /// (copy, not move), so nothing can be lost by recovering.
+    private func recoverOrphanedSavesIfEmpty() {
+        guard realKeyCount == 0 else { return }
+        let fm = FileManager.default
+        let base = Self.baseDirectory()
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: base, includingPropertiesForKeys: [.isDirectoryKey])
+        else { return }
+        let myFolder = identitySeed.split(separator: "|").first
+            .map(String.init) ?? identitySeed
+        var best: (dir: URL, values: [String: String], keys: Int)?
+        for dir in dirs where dir.lastPathComponent != identity {
+            let metaFile = dir.appendingPathComponent("identity.json")
+            if let data = try? Data(contentsOf: metaFile),
+               let meta = try? JSONSerialization.jsonObject(with: data)
+                   as? [String: String],
+               let folder = meta["folder"], folder != myFolder {
+                continue // another game's store: never adopt
+            }
+            let file = dir.appendingPathComponent("store.json")
+            guard let data = try? Data(contentsOf: file),
+                  let dict = try? JSONSerialization.jsonObject(with: data)
+                      as? [String: String] else { continue }
+            let keys = dict.keys
+                .filter { $0 != Self.migratedMarkerKey }.count
+            if keys > 0 && keys > (best?.keys ?? 0) {
+                best = (dir, dict, keys)
+            }
+        }
+        guard let found = best else { return }
+        for (key, value) in found.values where values[key] == nil {
+            values[key] = value
+        }
+        recoveredFrom = String(found.dir.lastPathComponent.prefix(8))
+        recoveredKeys = found.keys
+        writeNow()
+        NSLog("RMPlayer: save store recovered \(found.keys) keys " +
+              "from orphaned directory \(recoveredFrom ?? "?")")
+    }
+
+    /// Records which folder this store belongs to, so future
+    /// recovery can tell same-game orphans from other games.
+    private func writeIdentityMeta() {
+        let folder = identitySeed.split(separator: "|").first
+            .map(String.init) ?? identitySeed
+        let meta: [String: String] = [
+            "folder": folder, "seed": identitySeed,
+        ]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: meta) else { return }
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        try? data.write(
+            to: directory.appendingPathComponent("identity.json"),
+            options: [.atomic])
     }
 
     private static func baseDirectory() -> URL {
@@ -119,6 +199,9 @@ final class SaveStore {
         flushChunk()
         let meta: [String: Any] = [
             "migrated": migrated,
+            "dir": String(identity.prefix(8)),
+            "recoveredFrom": recoveredFrom ?? "",
+            "recoveredKeys": recoveredKeys,
             "keys": sorted.count - dropped,
             "bytes": preloadedBytes,
             "large": totalBytes > Self.largePreloadThreshold,
@@ -309,7 +392,12 @@ enum SaveBridgeJS {
          'cap and were not preloaded', 'error');
   }
   diag('save bridge ready: ' + Object.keys(data).length + ' keys, ' +
-       (meta.bytes || 0) + ' bytes preloaded');
+       (meta.bytes || 0) + ' bytes preloaded, dir=' +
+       (meta.dir || '?') + ', migrated=' + (meta.migrated ? 'yes' : 'no') +
+       (meta.recoveredKeys
+         ? ', recovered ' + meta.recoveredKeys + ' keys from dir ' +
+           meta.recoveredFrom
+         : ''));
 
   var shim = {
     getItem: function(k) {

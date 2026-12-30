@@ -39,12 +39,17 @@ final class GameStore {
     }
 
     /// Stable per-game identity seed for the native save store:
-    /// picked folder path + game-root relative path. Different games
-    /// get isolated save stores even though they share one web origin.
+    /// picked folder NAME + game-root relative path. The absolute
+    /// path must not be part of it: re-picking the same folder (or
+    /// iOS changing the container path) changed the hash and the
+    /// game silently got an empty save store (device log
+    /// 2026-12-30: 9 keys -> 0 keys). Name+relative path survives
+    /// re-picking and moving the folder; different games (different
+    /// folder names) stay isolated despite sharing one web origin.
     var identitySeed: String? {
         guard let picked = pickedFolderURL else { return nil }
         let rel = UserDefaults.standard.string(forKey: relativeRootKey) ?? ""
-        return picked.path + "|" + rel
+        return picked.lastPathComponent + "|" + rel
     }
 
     // MARK: - Save / restore

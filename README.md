@@ -7,7 +7,7 @@
 - Bundle ID：`com.leslie.rmplayer`
 - 最低 iOS 14，iPhone + iPad，横屏全屏
 - 未签名 IPA：用 LiveContainer 导入，不占签名位；也可用 TrollStore / 签名工具
-- 当前版本：1.8 (build 9)（覆盖导入时认这个版本号，确认真的换上了新版）
+- 当前版本：1.9 (build 10)（覆盖导入时认这个版本号，确认真的换上了新版）
 
 ## 使用步骤
 

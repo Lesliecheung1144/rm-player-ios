@@ -53,7 +53,7 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
     try {
       window.__rmDiagLog.push({
         t: performance.now() / 1000, level: level || 'info',
-        msg: String(msg).slice(0, 600)
+        msg: String(msg).slice(0, 1000)
       });
       if (window.__rmDiagLog.length > 200) window.__rmDiagLog.shift();
       if (window.__rmRenderDiag) window.__rmRenderDiag();
@@ -66,10 +66,69 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
   };
 
   // ---- Global error capture (full diagnostics, not just audio) ----
+  // Format EVERY argument: the plugin error page that crashed on
+  // device (2026-12-30) logged an empty first line -- it calls
+  // console.error with a stack string / multiple args / an object,
+  // and String(arg) on those yielded '' or '[object Object]'.
+  function __rmFormatArg(a) {
+    try {
+      if (a instanceof Error) {
+        var head = (a.name || 'Error') + ': ' + (a.message || '(no message)');
+        if (a.stack) {
+          var lines = String(a.stack).split('\n').filter(function(l) {
+            return l.trim().length > 0;
+          });
+          // Stack first line usually repeats name+message; keep it
+          // only when it adds information.
+          if (lines.length && lines[0].indexOf(a.message || '\0') < 0) {
+            head += ' | ' + lines[0];
+          }
+          head += ' | ' + lines.slice(1, 4).join(' | ');
+        }
+        return head;
+      }
+      if (typeof a === 'string') return a;
+      if (a === undefined) return 'undefined';
+      if (a === null) return 'null';
+      if (typeof a === 'object' || typeof a === 'function') {
+        // Error-like plain objects ({message, stack}) first.
+        if (a.message || a.stack) {
+          return String(a.name || 'Error') + ': ' +
+            String(a.message || '(no message)') +
+            (a.stack ? ' | ' + String(a.stack).split('\n')
+              .filter(function(l) { return l.trim().length > 0; })
+              .slice(0, 3).join(' | ') : '');
+        }
+        try {
+          var seen = [];
+          var json = JSON.stringify(a, function(k, v) {
+            if (v && typeof v === 'object') {
+              if (seen.indexOf(v) >= 0) return '[circular]';
+              seen.push(v);
+            }
+            return v;
+          });
+          if (json && json !== '{}') return json;
+        } catch (e) {}
+        return Object.prototype.toString.call(a) + ' keys=' +
+          Object.keys(a).slice(0, 10).join(',');
+      }
+      return String(a);
+    } catch (e) {
+      try { return String(a); } catch (e2) { return '[unprintable]'; }
+    }
+  }
+  function __rmFormatArgs(args) {
+    var parts = Array.prototype.map.call(args, __rmFormatArg);
+    var joined = parts.join(' ').trim();
+    if (!joined) {
+      joined = '(empty args: ' + Array.prototype.map.call(args,
+        function(a) { return typeof a; }).join(',') + ')';
+    }
+    return joined;
+  }
   try {
     window.addEventListener('error', function(e) {
-      // Resource load errors (img/script/audio) bubble in capture
-      // phase with e.target set and no e.message.
       var target = e && e.target;
       if (target && target !== window &&
           (target.src || target.href)) {
@@ -79,35 +138,32 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
           'error');
         return;
       }
-      var stack = '';
-      var errMsg = e.message || '';
-      try {
-        if (e.error) {
-          // e.message is sometimes empty/generic; the Error object
-          // carries the real first line (lost in the 2026-12-30
-          // replay-gallery crash log).
-          if (!errMsg && e.error.message) errMsg = e.error.message;
-          if (e.error.stack) {
-            stack = ' | ' + String(e.error.stack).split('\n')
-              .slice(0, 3).join(' | ');
-          }
-        }
-      } catch (err) {}
-      window.__rmDiag('onerror: ' + (errMsg || 'unknown') + ' @ ' +
+      var errText = '';
+      if (e.error !== undefined && e.error !== null) {
+        errText = __rmFormatArg(e.error);
+      }
+      var msg = e.message || '';
+      // Prefer whichever carries more: e.message is sometimes
+      // empty/generic while e.error has the real first line.
+      var head;
+      if (msg && errText.indexOf(msg) >= 0) {
+        // Keep the plain message first, append stack detail.
+        var stackPart = errText.indexOf(' | ');
+        head = msg + (stackPart >= 0 ? errText.slice(stackPart) : '');
+      } else {
+        head = errText.length > msg.length ? errText : msg;
+      }
+      if (!head) head = 'unknown (no message, no error object)';
+      var pipe = head.indexOf(' | ');
+      var firstLine = pipe >= 0 ? head.slice(0, pipe) : head;
+      var rest = pipe >= 0 ? head.slice(pipe) : '';
+      window.__rmDiag('onerror: ' + firstLine + ' @ ' +
         String(e.filename || '').split('/').pop() + ':' +
-        (e.lineno || 0) + ':' + (e.colno || 0) + stack, 'error');
+        (e.lineno || 0) + ':' + (e.colno || 0) + rest, 'error');
     }, true);
     window.addEventListener('unhandledrejection', function(e) {
-      var r = e && e.reason;
-      var rStack = '';
-      try {
-        if (r && r.stack) {
-          rStack = ' | ' + String(r.stack).split('\n')
-            .slice(0, 3).join(' | ');
-        }
-      } catch (err) {}
       window.__rmDiag('unhandledrejection: ' +
-        String(r && r.message || r) + rStack, 'error');
+        __rmFormatArg(e && e.reason), 'error');
     });
     ['error', 'warn'].forEach(function(level) {
       var orig = console[level];
@@ -115,17 +171,8 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
       var wrapped = function() {
         try {
           window.__rmDiag('console.' + level + ': ' +
-            Array.prototype.map.call(arguments, function(a) {
-              if (a instanceof Error) {
-                var head = (a.name || 'Error') + ': ' + (a.message || '');
-                if (a.stack) {
-                  head += ' | ' + String(a.stack).split('\n')
-                    .slice(0, 3).join(' | ');
-                }
-                return head;
-              }
-              return String(a);
-            }).join(' '), level === 'error' ? 'error' : 'warn');
+            __rmFormatArgs(arguments),
+            level === 'error' ? 'error' : 'warn');
         } catch (e) {}
         return orig.apply(console, arguments);
       };
@@ -149,8 +196,25 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
   // line, then a running count every 50 probes. Real 404s stay
   // error.
   var __rmSaveProbe404 = 0;
+  // Repetition aggregation: a text-blip SE fires per character, so
+  // the same audio 200 / decode lines repeat hundreds of times and
+  // evict real errors from the 200-entry ring buffer. Log the
+  // first occurrence, then a running count every 50.
+  var __rmAggCounts = {};
+  function __rmAggShouldLog(key) {
+    var n = (__rmAggCounts[key] || 0) + 1;
+    __rmAggCounts[key] = n;
+    return n === 1 || n % 50 === 0 ? n : 0;
+  }
   function __rmLogHttp(kind, status, size, url) {
     var tail = url.split('/').slice(-2).join('/');
+    if (status === 200 && __rmIsAudioURL(url)) {
+      var n = __rmAggShouldLog('http200:' + tail);
+      if (!n) return;
+      window.__rmDiag(kind + ' 200 ' + size + 'B ' + tail +
+        (n > 1 ? ' x' + n + ' (aggregated)' : ''), 'info');
+      return;
+    }
     if (status !== 200 && /\.(rpgsave|rmmzsave)(\?|$)/i.test(url)) {
       __rmSaveProbe404++;
       if (__rmSaveProbe404 === 1 || __rmSaveProbe404 % 50 === 0) {
@@ -343,9 +407,13 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
         return small ? __rmDecodeInWorker(copy) : __rmDecodeOnMain(copy);
       })
       .then(function(decoded) {
-        window.__rmDiag('decode OK via ' + via + ' ' +
-          Math.round(performance.now() - t0) + 'ms ' +
-          decoded.sampleRate + 'Hz ch' + decoded.channels.length);
+        var ms = Math.round(performance.now() - t0);
+        var n = __rmAggShouldLog('decodeOK:' + via);
+        if (ms > 100 || n) {
+          window.__rmDiag('decode OK via ' + via + ' ' + ms + 'ms ' +
+            decoded.sampleRate + 'Hz ch' + decoded.channels.length +
+            (n > 1 ? ' x' + n + ' (aggregated)' : ''));
+        }
         return __rmToAudioBuffer(ctx, decoded);
       });
   }
@@ -359,22 +427,40 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
       var ctx = this;
       var promise;
       if (__rmIsOggVorbis(data)) {
-        window.__rmDiag('decodeAudioData: ogg vorbis ' +
-          (data.byteLength || 0) + 'B, ctx=' + ctx.state);
+        var dn = __rmAggShouldLog('decodeReq:ogg:' +
+          (data.byteLength || 0));
+        if (dn) {
+          window.__rmDiag('decodeAudioData: ogg vorbis ' +
+            (data.byteLength || 0) + 'B, ctx=' + ctx.state +
+            (dn > 1 ? ' x' + dn + ' (aggregated)' : ''));
+        }
         promise = __rmDecodeOgg(ctx, data).catch(function(err) {
           window.__rmDiag('vorbis decode FAIL: ' +
             String(err && err.message || err) + '; trying native', 'error');
           // Last resort: native decoder (future iOS may support it).
           return __rmNativeDecode(orig, ctx, data).then(function(buf) {
-            window.__rmDiag('decode OK via native (fallback)');
+            var fn = __rmAggShouldLog('decodeOK:native-fallback');
+            if (fn) {
+              window.__rmDiag('decode OK via native (fallback)' +
+                (fn > 1 ? ' x' + fn + ' (aggregated)' : ''));
+            }
             return buf;
           }, function() { throw err; });
         });
       } else {
-        window.__rmDiag('decodeAudioData: non-ogg ' +
-          (data && data.byteLength || 0) + 'B, native, ctx=' + ctx.state);
+        var nn = __rmAggShouldLog('decodeReq:native:' +
+          (data && data.byteLength || 0));
+        if (nn) {
+          window.__rmDiag('decodeAudioData: non-ogg ' +
+            (data && data.byteLength || 0) + 'B, native, ctx=' +
+            ctx.state + (nn > 1 ? ' x' + nn + ' (aggregated)' : ''));
+        }
         promise = __rmNativeDecode(orig, ctx, data).then(function(buf) {
-          window.__rmDiag('decode OK via native');
+          var on = __rmAggShouldLog('decodeOK:native');
+          if (on) {
+            window.__rmDiag('decode OK via native' +
+              (on > 1 ? ' x' + on + ' (aggregated)' : ''));
+          }
           return buf;
         }, function(err) {
           window.__rmDiag('native decode FAIL: ' +

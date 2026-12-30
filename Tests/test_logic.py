@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.8 build 9 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.8;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 9;") == 2)
+    check("version 1.9 build 10 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.9;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 10;") == 2)
     check("SaveBridge registered in project (4 refs)",
           pbx.count("SaveBridge.swift") >= 4)
     check("CheatMenuJS registered in project",
@@ -684,6 +684,13 @@ eval(bootstrap);
   (winListeners['error'] || []).forEach(f => f({ target: { tagName: 'IMG', src: 'rmgame://game/img/pic.png' } }));
   (winListeners['unhandledrejection'] || []).forEach(f => f({ reason: new Error('rej') }));
   console.error(new Error('console boom')); console.warn('console careful');
+  console.error('', 'stackline1\nstackline2', {code: 7});
+  console.error({message: 'plain object boom', stack: 'Error: plain\n at x.js:1'});
+  console.error();
+  for (let i = 0; i < 60; i++) {
+    const ax = new XMLHttpRequest();
+    ax.open('GET', 'rmgame://game/audio/se/blip.m4a'); ax.send();
+  }
   const xhr = new XMLHttpRequest(); xhr.open('GET', 'rmgame://game/audio/bgm/missing.m4a'); xhr.send();
   const xhr2 = new XMLHttpRequest(); xhr2.open('GET', 'rmgame://game/data/Map001.json'); xhr2.send();
   await fetch('rmgame://game/img/gone.png');
@@ -696,36 +703,41 @@ eval(bootstrap);
   let replayCount = 0, stopCount = 0, playCount = 0, bgmPlaying = true;
   global.AudioManager = { _currentBgm: { name: 'Town' }, _currentBgs: { name: '' },
                           _bgmBuffer: { isPlaying: () => bgmPlaying },
-                          replayBgm() { replayCount++; }, replayBgs() {},
+                          replayBgm() { replayCount++;
+                            throw new TypeError("undefined is not an object (evaluating 'bgm.volume = this._savedVol_OC')"); },
+                          replayBgs() { throw new Error('replayBgs hook'); },
                           stopBgm() { stopCount++; },
                           playBgm(b) { playCount++; bgmPlaying = true;
                                        this._currentBgm = b; } };
   (docListeners['touchstart'] || []).forEach(f => f());
   await new Promise(r => setTimeout(r, 200));
   out.ctxState = ctx.state; out.kicked = !!global.__kicked;
-  out.replayed = replayCount > 0;
+  out.replayed = playCount > 0 && replayCount === 0;
   // Simulate background -> foreground: iOS interrupts the context,
   // visibilitychange visible must resume + replay without a touch.
-  ctx.state = 'interrupted'; replayCount = 0; fakeNow += 1000;
+  ctx.state = 'interrupted'; replayCount = 0; playCount = 0; fakeNow += 1000;
+  global.document.visibilityState = 'hidden';
+  (docListeners['visibilitychange'] || []).forEach(f => f());
   global.document.visibilityState = 'visible';
   (docListeners['visibilitychange'] || []).forEach(f => f());
   await new Promise(r => setTimeout(r, 200));
-  out.fgState = ctx.state; out.fgReplayed = replayCount > 0;
+  out.fgState = ctx.state; out.fgReplayed = playCount > 0 && replayCount === 0;
   // Burst dedupe: an immediate second signal is logged + skipped,
   // manual menu recovery bypasses the dedupe.
-  replayCount = 0;
+  replayCount = 0; playCount = 0;
   global.__rmResumeAudio('manual-menu');
   global.__rmResumeAudio('focus');
   await new Promise(r => setTimeout(r, 200));
-  out.dedupeSkipped = replayCount === 1;
+  out.dedupeSkipped = playCount === 1 && replayCount === 0;
+  playCount = 0;
   global.__rmResumeAudio('manual-menu');
   await new Promise(r => setTimeout(r, 200));
-  out.manualReplayed = replayCount > 0;
+  out.manualReplayed = playCount > 0 && replayCount === 0;
   // Heartbeat: page frozen (no notifications), timer wakes 6s late.
-  ctx.state = 'interrupted'; replayCount = 0; fakeNow += 6000;
+  ctx.state = 'interrupted'; replayCount = 0; playCount = 0; fakeNow += 20000;
   intervals.forEach(f => { try { f(); } catch (e) {} });
   await new Promise(r => setTimeout(r, 200));
-  out.heartbeatState = ctx.state; out.heartbeatReplayed = replayCount > 0;
+  out.heartbeatState = ctx.state; out.heartbeatReplayed = playCount > 0 && replayCount === 0;
   // Closed context: logged loudly, not silently resumed.
   ctx.state = 'closed'; fakeNow += 1000;
   global.__rmResumeAudio('manual-menu');
@@ -762,11 +774,11 @@ eval(bootstrap);
   ctx.state = 'running'; replayCount = 0; stopCount = 0;
   playCount = 0; bgmPlaying = false;
   global.AudioManager.playBgm = function(b) { playCount++;
-    bgmPlaying = true; this._currentBgm = b; };
+    if (playCount >= 2) bgmPlaying = true; this._currentBgm = b; };
   global.__rmResumeAudio('manual-menu');
   await new Promise(r => setTimeout(r, 300));
-  out.verifyForceRestart = replayCount === 1 && playCount === 1
-    && stopCount === 1;
+  out.verifyForceRestart = replayCount === 0 && playCount === 2
+    && stopCount === 2;
   // Retry cap: resume always fails -> attempts stop at 5, logged.
   ctx.state = 'interrupted'; resumeCalls = 0;
   ctx.resume = () => { resumeCalls++; ctx.state = 'suspended';
@@ -806,7 +818,7 @@ eval(bootstrap);
             check("onerror captured with file:line",
                   "onerror: boom @ main.js:42:7" in msgs)
             check("resource error captured", "resource FAIL <img> img/pic.png" in msgs)
-            check("unhandledrejection captured", "unhandledrejection: rej" in msgs)
+            check("unhandledrejection captured", "unhandledrejection: Error: rej" in msgs)
             check("console.error Error object: message + stack kept",
                   any("console.error: Error: console boom" in m_
                       and "at " in m_ for m_ in r["msgs"])
@@ -859,7 +871,16 @@ eval(bootstrap);
                   and "resume retries exhausted after 5 attempts" in msgs)
             check("replay skipped logged when no current Bgm",
                   "replay skipped (no current Bgm/Bgs" in msgs
-                  and "replayBgm name=Town" in msgs)
+                  and "force restart BGM name=Town" in msgs
+                  and "replay FAIL" not in msgs
+                  and "_savedVol_OC" not in msgs)
+            check("console.error all args formatted (stack string, object, empty)",
+                  "stackline1" in msgs and '"code":7' in msgs
+                  and "plain object boom" in msgs
+                  and "(empty args:" in msgs)
+            check("audio 200 aggregated per path",
+                  "se/blip.m4a x50 (aggregated)" in msgs
+                  and msgs.count("se/blip.m4a") == 2)
             check("overlay shown with <=15 lines",
                   r["overlayFound"] and 0 < r["overlayLines"] <= 15)
             # Overlay shows only the last 15 entries; with the extra
@@ -884,6 +905,17 @@ eval(bootstrap);
     check("save store native: atomic write + clear-all + identity hash",
           ".atomic" in save_swift and "clearAllStores" in save_swift
           and "SHA256" in save_swift and "maxPreloadBytes" in save_swift)
+    store_swift = open(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "RMPlayer",
+        "GameStore.swift"), encoding="utf-8").read()
+    check("save identity = folder name + relative path (not abs path)",
+          "picked.lastPathComponent" in store_swift
+          and "picked.path +" not in store_swift)
+    check("orphaned save recovery: scan, richest, copy not move, meta guard",
+          "recoverOrphanedSavesIfEmpty" in save_swift
+          and "identity.json" in save_swift
+          and "recoveredKeys" in save_swift
+          and "dir=" in save_swift)
     if sm:
         import subprocess, tempfile
         harness = r"""
