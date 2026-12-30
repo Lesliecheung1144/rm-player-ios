@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.13 build 14 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.13;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 14;") == 2)
+    check("version 1.14 build 15 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.14;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 15;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -392,6 +392,23 @@ def main():
               'name: "cancel"', 'name: "escape"', 'name: "shift"',
               "virtual key", "Input._currentState"])
           and "missing __rmKey" in swift)
+    check("virtual keys: every tap native receipt + highlight",
+          "Every tap leaves a native receipt" in swift
+          and "alpha: 0.55" in swift)
+    check("audio volume chain logged + repaired + route logged",
+          "__rmVolumeChain" in swift
+          and "audio volume repaired" in swift
+          and "_savedVol_OC" in swift
+          and "audioRouteDescription" in swift
+          and "currentRoute" in app_delegate
+          and "route=" in swift)
+    check("memory: img count learned + 3M cap + scene hooks",
+          "img file count learned" in swift
+          and "__rmSetImageFileCount" in swift
+          and "3000000" in swift
+          and "loadMapData" in swift
+          and "__rmClearAudioCaches" in swift
+          and "Scene_Map" in swift)
     check("overlay toggles: ack + bootstrap fallback + documentElement",
           "setOverlay" in swift and "missing" in swift
           and "__rmBootstrapInstalled" in swift
@@ -468,6 +485,20 @@ function run(fps, lowRes, withGraphics) {
   out.keyDownAck = global.__rmKey('keydown', 'ArrowUp', 'ArrowUp', 38, 'up');
   out.inputUpHeld = global.Input._currentState.up;
   out.keyUpAck = global.__rmKey('keyup', 'ArrowUp', 'ArrowUp', 38, 'up');
+  out.arrowDispatched = global.__dispatched.slice();
+  global.__dispatched = [];
+  out.okAck = global.__rmKey('keydown', 'z', 'KeyZ', 90, 'ok');
+  out.okStates = [global.Input._currentState.ok, global.Input._currentState.z];
+  out.okCodes = global.__dispatched.filter(d => d[0] === 'doc').map(d => d[2]);
+  global.__rmKey('keyup', 'z', 'KeyZ', 90, 'ok');
+  out.okAfterUp = global.Input._currentState.ok;
+  global.__dispatched = [];
+  global.__rmKey('keydown', 'x', 'KeyX', 88, 'cancel');
+  out.cancelStates = [global.Input._currentState.cancel,
+                      global.Input._currentState.escape,
+                      global.Input._currentState.menu];
+  out.cancelCodes = global.__dispatched.filter(d => d[0] === 'doc').map(d => d[2]);
+  global.__rmKey('keyup', 'x', 'KeyX', 88, 'cancel');
   out.inputUpAfter = global.Input._currentState.up;
   out.dispatched = global.__dispatched;
   out.fpsAck = global.__rmSetFps(true);
@@ -519,10 +550,17 @@ console.log(JSON.stringify({
             check("virtual key writes Input state, held until keyup",
                   on["inputUpHeld"] is True and on["inputUpAfter"] is False
                   and "Input.up=true" in on["keyDownAck"])
+            check("confirm key sends Enter+Z+Space and sets ok/z",
+                  on["okCodes"] == [13, 90, 32]
+                  and on["okStates"] == [True, True]
+                  and on["okAfterUp"] is False)
+            check("cancel key sends X+Esc and sets cancel/escape/menu",
+                  on["cancelCodes"] == [88, 27]
+                  and on["cancelStates"] == [True, True, True])
             check("virtual key dispatched to document and window",
-                  ["doc", "keydown", 38] in on["dispatched"]
-                  and ["win", "keydown", 38] in on["dispatched"]
-                  and ["doc", "keyup", 38] in on["dispatched"])
+                  ["doc", "keydown", 38] in on["arrowDispatched"]
+                  and ["win", "keydown", 38] in on["arrowDispatched"]
+                  and ["doc", "keyup", 38] in on["arrowDispatched"])
             check("overlay toggles ack + show immediately",
                   on["fpsAck"] == "fps on"
                   and on["fpsDivsAfterToggle"] >= 1
@@ -1050,7 +1088,7 @@ eval(bootstrap);
                   and "StorageManager.save FAIL Error: quota boom" in msgs
                   and "direct save ok key=RPG File1" in msgs)
             check("memory guard caps image cache + pixi GC (huge img)",
-                  r["imageCacheLimit"] == 6000000
+                  r["imageCacheLimit"] == 3000000
                   and r["pixiGcIdle"] == 60
                   and r["textureGcIdle"] == 60
                   and "memory guard:" in msgs

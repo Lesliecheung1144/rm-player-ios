@@ -403,6 +403,60 @@ final class GameViewController: UIViewController,
             !am._bgmBuffer.isPlaying());
         } catch (e) { return false; }
       }
+
+      // Output-layer check (2026-12-30 v1.13): recovery chain
+      // completed (resume ok, force restart, verify isPlaying)
+      // yet nothing audible. A plugin volume hook
+      // (_savedVol_OC) may have zeroed the gain chain. Log every
+      // volume value and repair zeros back to the configured
+      // volume on each force restart + verify.
+      function __rmVolumeChain(tag) {
+        try {
+          var am = window.AudioManager || {};
+          var cfg = (window.ConfigManager &&
+                     typeof ConfigManager.bgmVolume === 'number')
+            ? ConfigManager.bgmVolume : null;
+          var buf = am._bgmBuffer || {};
+          var gain = (buf._gainNode && buf._gainNode.gain)
+            ? buf._gainNode.gain.value : null;
+          var master = (window.WebAudio && WebAudio._masterGainNode &&
+                        WebAudio._masterGainNode.gain)
+            ? WebAudio._masterGainNode.gain.value : null;
+          __rmDiagLog('audio volume (' + tag + '): _bgmVolume=' +
+            am._bgmVolume + ' config=' + cfg + ' bgm.volume=' +
+            (am._currentBgm && am._currentBgm.volume) +
+            ' bufferGain=' + gain + ' masterGain=' + master);
+          var target = (cfg && cfg > 0) ? cfg : 90;
+          var fixed = [];
+          if (typeof am._bgmVolume === 'number' &&
+              am._bgmVolume <= 0) {
+            am._bgmVolume = target; fixed.push('_bgmVolume=' + target);
+          }
+          if (am._currentBgm &&
+              typeof am._currentBgm.volume === 'number' &&
+              am._currentBgm.volume <= 0) {
+            am._currentBgm.volume = target;
+            fixed.push('bgm.volume=' + target);
+          }
+          if (gain !== null && gain <= 0 && buf._gainNode.gain) {
+            buf._gainNode.gain.value = target / 100;
+            fixed.push('bufferGain=' + (target / 100));
+          }
+          if (master !== null && master <= 0 &&
+              WebAudio._masterGainNode.gain) {
+            WebAudio._masterGainNode.gain.value = 1;
+            fixed.push('masterGain=1');
+          }
+          if (fixed.length) {
+            __rmDiagLog('audio volume repaired (' + tag + '): ' +
+              fixed.join(', '), 'warn');
+          }
+          return fixed.length;
+        } catch (e) {
+          __rmDiagLog('audio volume check FAIL ' + e, 'warn');
+          return 0;
+        }
+      }
       function __rmForceRestartBgm(why) {
         try {
           var am = window.AudioManager;
@@ -412,13 +466,22 @@ final class GameViewController: UIViewController,
               '(no current Bgm) why=' + why, 'warn');
             return false;
           }
+          __rmVolumeChain('before-restart');
           var bgm = {};
           for (var k in am._currentBgm) bgm[k] = am._currentBgm[k];
+          if (typeof bgm.volume === 'number' && bgm.volume <= 0) {
+            bgm.volume = 90;
+          }
           __rmDiagLog('audio: force restart BGM name=' + bgm.name +
             ' why=' + why);
           if (typeof am.stopBgm === 'function') am.stopBgm();
           am.playBgm(bgm);
           __rmDiagLog('audio: force restart issued name=' + bgm.name);
+          // New buffer is created async; re-check its gain once
+          // it exists (plugin may zero it on creation).
+          setTimeout(function() {
+            __rmVolumeChain('after-restart');
+          }, 700);
           return true;
         } catch (e) {
           __rmDiagLog('audio: force restart FAIL ' + e, 'error');
@@ -461,6 +524,7 @@ final class GameViewController: UIViewController,
             }
             __rmDiagLog('audio: verify BGM name=' +
               am._currentBgm.name + ' isPlaying=' + playing);
+            __rmVolumeChain('verify');
             if (playing === false && !alreadyForced) {
               if (__rmForceRestartBgm('verify-not-playing')) {
                 __rmVerifyBgm(gen, true);
@@ -875,7 +939,10 @@ final class GameViewController: UIViewController,
                   : mb <= 4096 ? 6000000
                   : mb <= 6144 ? 8000000 : 10000000;
         if (__rmImageFileCount >= 10000) {
-          limit = Math.min(limit, 6000000);
+          // 6M still got jetsam-killed at a map change on
+          // device (v1.13, low-res on); sequence frames are
+          // large, so cap hard for image-heavy games.
+          limit = Math.min(limit, 3000000);
         }
         return limit;
       }
@@ -985,9 +1052,19 @@ final class GameViewController: UIViewController,
             if (ImageManager._cache) caches.push(ImageManager._cache);
           }
           caches.forEach(function(cache) {
-            if (cache && typeof cache._truncateCache === 'function') {
-              cache._truncateCache();
-              did.push('imageCache._truncateCache');
+            if (!cache) return;
+            // Temporarily zero the limit so _truncateCache
+            // actually evicts, then restore the cap.
+            var savedLimit = cache.limit;
+            try {
+              if (typeof savedLimit === 'number') cache.limit = 0;
+              if (typeof cache._truncateCache === 'function') {
+                cache._truncateCache();
+                did.push('imageCache._truncateCache');
+              }
+            } catch (e) {}
+            if (typeof savedLimit === 'number') {
+              cache.limit = savedLimit;
             }
           });
         } catch (e) {}
@@ -1007,7 +1084,83 @@ final class GameViewController: UIViewController,
           did.length ? 'info' : 'warn');
         return did.join(',');
       };
-      setInterval(__rmInstallMemoryGuard, 1000);
+      // Native may learn the img count after bootstrap ran
+      // (restored game, count never persisted: imgFiles=0 on
+      // device v1.13). Accept late updates and re-apply caps.
+      window.__rmSetImageFileCount = function(n) {
+        if (typeof n === 'number' && n > __rmImageFileCount) {
+          __rmImageFileCount = n;
+          __rmDiagLog('memory: imgFiles updated to ' + n);
+          __rmInstallMemoryGuard();
+        }
+        return __rmImageFileCount;
+      };
+      // Scene/map change is the jetsam moment (Now Loading):
+      // drop image + audio caches before the new map loads its
+      // sequence frames. Hook DataManager.loadMapData and
+      // Scene_Map create/terminate when they appear.
+      function __rmInstallSceneMemoryHooks() {
+        try {
+          var dm = window.DataManager;
+          if (dm && typeof dm.loadMapData === 'function' &&
+              !dm.loadMapData.__rmWrapped) {
+            var origLoad = dm.loadMapData;
+            var wrappedLoad = function(mapId) {
+              window.__rmClearImageCaches('loadMapData ' + mapId);
+              window.__rmClearAudioCaches('loadMapData ' + mapId);
+              return origLoad.apply(this, arguments);
+            };
+            wrappedLoad.__rmWrapped = true;
+            dm.loadMapData = wrappedLoad;
+            __rmDiagLog('memory: hooked DataManager.loadMapData');
+          }
+        } catch (e) {}
+        try {
+          var smap = window.Scene_Map;
+          if (smap && smap.prototype) {
+            ['create', 'terminate'].forEach(function(fn) {
+              var orig = smap.prototype[fn];
+              if (typeof orig === 'function' && !orig.__rmWrapped) {
+                var wrapped = function() {
+                  window.__rmClearImageCaches('Scene_Map.' + fn);
+                  return orig.apply(this, arguments);
+                };
+                wrapped.__rmWrapped = true;
+                smap.prototype[fn] = wrapped;
+                __rmDiagLog('memory: hooked Scene_Map.' + fn);
+              }
+            });
+          }
+        } catch (e) {}
+      }
+      // Decoded BGM PCM is tens of MB per track; MV keeps static
+      // buffers around. Release non-current static audio buffers
+      // on map change / memory pressure.
+      window.__rmClearAudioCaches = function(reason) {
+        var freed = 0;
+        try {
+          var am = window.AudioManager;
+          if (am && am._staticBuffers) {
+            am._staticBuffers.forEach(function(buf) {
+              try {
+                if (buf && buf !== am._bgmBuffer &&
+                    buf !== am._bgsBuffer &&
+                    typeof buf.stop === 'function') {
+                  buf.stop(); freed++;
+                }
+              } catch (e) {}
+            });
+            am._staticBuffers = [];
+          }
+        } catch (e) {}
+        __rmDiagLog('memory: clear audio caches (' + reason +
+          ') freed=' + freed);
+        return freed;
+      };
+      setInterval(function() {
+        __rmInstallMemoryGuard();
+        __rmInstallSceneMemoryHooks();
+      }, 1000);
 
       // ---- Engine error capture + plugin compat shims ----
       // Device log 2026-12-30 (v1.9): a crash showed only a stack
@@ -1185,36 +1338,58 @@ final class GameViewController: UIViewController,
       // direction keeps walking. Every injection is logged.
       window.__rmKey = function(type, key, code, keyCode, name) {
         var down = (type === 'keydown');
-        try {
-          var e = new KeyboardEvent(type, { key: key, code: code,
-                                            bubbles: true,
-                                            cancelable: true,
-                                            repeat: false });
-          Object.defineProperty(e, 'keyCode',
-            { get: function() { return keyCode; } });
-          Object.defineProperty(e, 'which',
-            { get: function() { return keyCode; } });
-          document.dispatchEvent(e);
-          window.dispatchEvent(e);
-        } catch (err) {
-          __rmDiagLog('virtual key dispatch FAIL ' + err, 'error');
-        }
+        // Confirm/cancel had no log lines on device while arrows
+        // worked (2026-12-30 v1.13): send every key the engine
+        // maps to that action (MV keyMapper: ok=Enter/Z/Space,
+        // cancel=X/Esc, menu=Esc, shift=Shift) and write every
+        // matching Input state, so one plugin remap cannot eat it.
+        var variants = {
+          ok: [['Enter', 'Enter', 13], ['z', 'KeyZ', 90],
+               [' ', 'Space', 32]],
+          cancel: [['x', 'KeyX', 88], ['Escape', 'Escape', 27]],
+          escape: [['Escape', 'Escape', 27]],
+          menu: [['Escape', 'Escape', 27]],
+          shift: [['Shift', 'ShiftLeft', 16]]
+        };
+        var states = {
+          ok: ['ok', 'z'], cancel: ['cancel', 'escape', 'menu'],
+          escape: ['escape', 'menu'], menu: ['menu', 'escape'],
+          shift: ['shift']
+        };
+        var keys = variants[name] || [[key, code, keyCode]];
+        var codes = [];
+        keys.forEach(function(k) {
+          codes.push(k[2]);
+          try {
+            var e = new KeyboardEvent(type, { key: k[0], code: k[1],
+                                              bubbles: true,
+                                              cancelable: true,
+                                              repeat: false });
+            Object.defineProperty(e, 'keyCode',
+              { get: function() { return k[2]; } });
+            Object.defineProperty(e, 'which',
+              { get: function() { return k[2]; } });
+            document.dispatchEvent(e);
+            window.dispatchEvent(e);
+          } catch (err) {
+            __rmDiagLog('virtual key dispatch FAIL ' + err, 'error');
+          }
+        });
         var inputState = 'no-Input';
         try {
           if (window.Input && Input._currentState && name) {
-            Input._currentState[name] = down;
-            if (name === 'escape') Input._currentState.menu = down;
-            if (name === 'ok') Input._currentState.z = down;
+            (states[name] || [name]).forEach(function(n) {
+              Input._currentState[n] = down;
+            });
             inputState = 'Input.' + name + '=' + down;
           }
         } catch (err2) {
           inputState = 'Input FAIL ' + err2;
         }
         __rmDiagLog('virtual key ' + type + ' ' + (name || key) +
-                    ' keyCode=' + keyCode + ' ' + inputState);
+                    ' keyCodes=' + codes.join(',') + ' ' + inputState);
         return 'key ' + type + ' ' + (name || key) + ' ' + inputState;
       };
-
       // FPS overlay: pure-JS corner label, rAF-counted, updated every
       // 500ms. pointer-events none so it never eats game touches.
       var fpsDiv = null, fpsRaf = 0, fpsFrames = 0, fpsLast = 0;
@@ -1358,6 +1533,32 @@ final class GameViewController: UIViewController,
         menuButton.isHidden = false
         virtualKeysView.isHidden = !virtualKeysEnabled
         refreshUserScripts()
+        // Restored games may never have persisted the img count
+        // (key added after the folder was picked): bootstrap
+        // then ran with imgFiles=0 and the memory cap stayed
+        // loose (device v1.13). Count capped in background,
+        // persist, and push the real number into the live page.
+        let knownImg = lastCandidate?.subdirCounts["img"]
+            ?? UserDefaults.standard.integer(
+                forKey: "lastImageFileCount")
+        if knownImg <= 0 {
+            let imgDir = root.appendingPathComponent("img")
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let count = GameStore.shared.countFiles(
+                    in: imgDir, cap: 20000)
+                DispatchQueue.main.async {
+                    guard let self = self, count > 0 else { return }
+                    UserDefaults.standard.set(
+                        count, forKey: "lastImageFileCount")
+                    self.recordNativeDiagnostic(
+                        "img file count learned: \(count)")
+                    self.webView?.evaluateJavaScript(
+                        "window.__rmSetImageFileCount && " +
+                        "window.__rmSetImageFileCount(\(count));",
+                        completionHandler: nil)
+                }
+            }
+        }
         // Same rmgame:// origin for every game: bypass the HTTP cache
         // so a previously played game's files never shadow this one's.
         // (Saves live in localStorage, untouched by cache policy.)
@@ -1893,7 +2094,8 @@ final class GameViewController: UIViewController,
         let seq = audioRecoverySequence
         recordNativeDiagnostic(
             "native trigger #\(seq) \(reason) session=" +
-            "\(sessionOK ? "ok" : "FAIL")")
+            "\(sessionOK ? "ok" : "FAIL") route=" +
+            AppDelegate.audioRouteDescription())
         for (index, delay) in [0.2, 1.2].enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 [weak self] in
@@ -2067,8 +2269,11 @@ final class GameViewController: UIViewController,
                     self?.recordNativeDiagnostic(
                         "virtual key \(type) \(name) ERROR " +
                         "\(error.localizedDescription)")
-                } else if String(describing: result)
-                            .contains("missing") {
+                } else {
+                    // Every tap leaves a native receipt: v1.13
+                    // confirm taps had no log line at all, so
+                    // there was no way to tell touch-miss from
+                    // JS-miss. Log success too, not only missing.
                     self?.recordNativeDiagnostic(
                         "virtual key \(type) \(name) " +
                         "result=\(String(describing: result))")
@@ -2076,6 +2281,7 @@ final class GameViewController: UIViewController,
             }
         }
         view.addSubview(virtualKeysView)
+        view.bringSubviewToFront(virtualKeysView)
         view.bringSubviewToFront(menuButton)
     }
 
@@ -2191,12 +2397,16 @@ final class VirtualKeysView: UIView {
         button.widthAnchor.constraint(equalToConstant: 58).isActive = true
         button.heightAnchor.constraint(equalToConstant: 58).isActive = true
         let down = UIAction { [weak self] _ in
-            button.backgroundColor = UIColor(white: 1, alpha: 0.35)
+            button.backgroundColor = UIColor(white: 1, alpha: 0.55)
+            button.layer.borderColor =
+                UIColor(white: 1, alpha: 0.95).cgColor
             self?.keyHandler?("keydown", spec.key, spec.code,
                               spec.keyCode, spec.name)
         }
         let up = UIAction { [weak self] _ in
             button.backgroundColor = UIColor(white: 0, alpha: 0.30)
+            button.layer.borderColor =
+                UIColor(white: 1, alpha: 0.35).cgColor
             self?.keyHandler?("keyup", spec.key, spec.code,
                               spec.keyCode, spec.name)
         }

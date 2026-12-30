@@ -62,6 +62,22 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         Self.activatePlaybackAudioSessionWithRetries()
     }
 
+    /// Current output route for diagnostics: recovery can
+    /// complete in JS (isPlaying=true) yet stay inaudible if
+    /// the route points nowhere (device v1.13). .playback
+    /// without mixWithOthers is intentional (game audio should
+    /// not mix under other apps); log where it actually goes.
+    static func audioRouteDescription() -> String {
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs.map {
+            "\($0.portType.rawValue):\($0.portName)"
+        }
+        return "category=\(session.category.rawValue) " +
+            "options=\(session.categoryOptions.rawValue) " +
+            "outputs=[\(outputs.joined(separator: ","))] " +
+            "volume=\(session.outputVolume)"
+    }
+
     /// setActive can transiently fail right at foreground return
     /// while the system is still handing audio back; retry a few
     /// times instead of giving up silently (background-return
