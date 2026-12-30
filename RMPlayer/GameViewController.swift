@@ -149,13 +149,39 @@ final class GameViewController: UIViewController,
 
     /// Rebuilds the document-start user script from current settings so
     /// FPS / low-res defaults apply on the next page load.
+    /// Wrap one injected script segment in its own try/catch with a
+    /// completion marker, so a failure in one segment (vorbis /
+    /// save / bootstrap / cheat) cannot silently kill the others
+    /// and the diagnostics log shows exactly which segment failed
+    /// and why (2026-12-30: bootstrap SyntaxError killed virtual
+    /// keys, overlays, audio recovery and the compat shim, with
+    /// only "Script error" in the log).
+    private static func wrappedScript(name: String,
+                                      source: String) -> String {
+        "(function() { try {\n" + source + "\n" +
+        "window.__rmScriptOK = window.__rmScriptOK || {}; " +
+        "window.__rmScriptOK['\(name)'] = true; " +
+        "if (window.__rmDiag) window.__rmDiag('\(name) ok'); " +
+        "} catch (e) { " +
+        "window.__rmScriptErrors = window.__rmScriptErrors || {}; " +
+        "window.__rmScriptErrors['\(name)'] = " +
+        "String((e && e.stack) || e); " +
+        "if (window.__rmDiag) window.__rmDiag(" +
+        "'\(name) FAIL ' + window.__rmScriptErrors['\(name)'], " +
+        "'error'); " +
+        "if (window.console && console.error) " +
+        "console.error('\(name) FAIL', e); } })();"
+    }
+
     private func refreshUserScripts() {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
         // Ogg Vorbis decodeAudioData polyfill must hook prototypes
         // before any game script creates an AudioContext.
         controller.addUserScript(
-            WKUserScript(source: VorbisAudioJS.script,
+            WKUserScript(source: Self.wrappedScript(
+                             name: "vorbis",
+                             source: VorbisAudioJS.script),
                          injectionTime: .atDocumentStart,
                          forMainFrameOnly: true))
         // Save bridge: preload this game's KV, then install the
@@ -163,17 +189,23 @@ final class GameViewController: UIViewController,
         if let store = saveStore {
             for source in store.preloadScripts() {
                 controller.addUserScript(
-                    WKUserScript(source: source,
+                    WKUserScript(source: Self.wrappedScript(
+                                 name: "save-preload",
+                                 source: source),
                                  injectionTime: .atDocumentStart,
                                  forMainFrameOnly: true))
             }
             controller.addUserScript(
-                WKUserScript(source: SaveBridgeJS.script,
+                WKUserScript(source: Self.wrappedScript(
+                             name: "save-bridge",
+                             source: SaveBridgeJS.script),
                              injectionTime: .atDocumentStart,
                              forMainFrameOnly: true))
         }
         controller.addUserScript(
-            WKUserScript(source: Self.bootstrapJS(
+            WKUserScript(source: Self.wrappedScript(
+                              name: "bootstrap",
+                              source: Self.bootstrapJS(
                               fps: fpsEnabled,
                               lowRes: lowResEnabled,
                               diag: diagEnabled,
@@ -185,13 +217,15 @@ final class GameViewController: UIViewController,
                                   ?? UserDefaults.standard.integer(
                                       forKey: "lastImageFileCount"),
                               previousTermination:
-                                  previousTerminationReason),
+                                  previousTerminationReason)),
                          injectionTime: .atDocumentStart,
                          forMainFrameOnly: true))
         // Shell cheat menu overlay: defines __rmOpenCheatMenu only;
         // nothing is shown until the user picks it in the shell menu.
         controller.addUserScript(
-            WKUserScript(source: CheatMenuJS.script,
+            WKUserScript(source: Self.wrappedScript(
+                             name: "cheat",
+                             source: CheatMenuJS.script),
                          injectionTime: .atDocumentStart,
                          forMainFrameOnly: true))
     }
@@ -203,19 +237,29 @@ final class GameViewController: UIViewController,
                                     physicalMemoryMB: Int,
                                     imageFileCount: Int,
                                     previousTermination: String) -> String {
-        """
+        // RAW string: the JS below contains backslash
+        // escapes like split('\n'). In a plain Swift multiline
+        // string, \n becomes a literal newline inside the JS
+        // single-quoted string -> SyntaxError for the WHOLE
+        // bootstrap (device 2026-12-30 v1.11: Script error at
+        // start, __rmResumeAudio/__rmKey/__rmSetFps all missing,
+        // virtual keys + overlays + audio recovery + compat
+        // shim all dead). Other injected scripts already use
+        // raw strings; bootstrap was the odd one out.
+        #"""
     (function() {
       // Idempotent: native overlay toggles re-evaluate this script
       // as a fallback if __rmSetFps/__rmSetDiag are missing in the
       // live page (2026-12-30: toggles silently did nothing).
       if (window.__rmBootstrapInstalled) return;
       window.__rmBootstrapInstalled = true;
-      var __rmFpsDefault = \(fps ? "true" : "false");
-      var __rmLowRes = \(lowRes ? "true" : "false");
-      var __rmDiagDefault = \(diag ? "true" : "false");
-      var __rmPhysicalMemoryMB = \(physicalMemoryMB);
-      var __rmImageFileCount = \(imageFileCount);
-      var __rmPreviousTermination = "\(previousTermination)";
+      try {
+      var __rmFpsDefault = \#(fps ? "true" : "false");
+      var __rmLowRes = \#(lowRes ? "true" : "false");
+      var __rmDiagDefault = \#(diag ? "true" : "false");
+      var __rmPhysicalMemoryMB = \#(physicalMemoryMB);
+      var __rmImageFileCount = \#(imageFileCount);
+      var __rmPreviousTermination = "\#(previousTermination)";
       if (window.__rmDiag) {
         window.__rmDiag('shell: previous termination=' +
           __rmPreviousTermination + ' physicalMemoryMB=' +
@@ -1285,8 +1329,21 @@ final class GameViewController: UIViewController,
           });
         }
       }
+      window.__rmBootstrapOK = true;
+      if (window.__rmDiag) window.__rmDiag('bootstrap ok');
+    } catch (e) {
+      window.__rmBootstrapInstalled = false;
+      window.__rmBootstrapError = String((e && e.stack) || e);
+      if (window.__rmDiag) {
+        window.__rmDiag('bootstrap FAIL ' + window.__rmBootstrapError,
+          'error');
+      }
+      if (window.console && console.error) {
+        console.error('bootstrap FAIL', e);
+      }
+    }
     })();
-    """
+    """#
     }
 
     private func startGame(root: URL) {
@@ -1858,14 +1915,47 @@ final class GameViewController: UIViewController,
                     ": 'missing __rmResumeAudio');"
                 webView.evaluateJavaScript(js) { [weak self] result, error in
                     completed = true
+                    guard let self = self else { return }
                     if let error = error {
-                        self?.recordNativeDiagnostic(
+                        self.recordNativeDiagnostic(
                             "audio JS ack #\(seq) nudge \(index + 1) " +
                             "ERROR \(error.localizedDescription)")
-                    } else {
-                        self?.recordNativeDiagnostic(
-                            "audio JS ack #\(seq) nudge \(index + 1) " +
-                            "result=\(String(describing: result))")
+                        return
+                    }
+                    self.recordNativeDiagnostic(
+                        "audio JS ack #\(seq) nudge \(index + 1) " +
+                        "result=\(String(describing: result))")
+                    // Missing recovery function = bootstrap never
+                    // ran in this page. Re-inject it live and
+                    // retry once instead of logging missing
+                    // forever (v1.11 device log: every ack was
+                    // missing __rmResumeAudio).
+                    if String(describing: result)
+                        .contains("missing") {
+                        let bootstrap = Self.bootstrapJS(
+                            fps: self.fpsEnabled,
+                            lowRes: self.lowResEnabled,
+                            diag: self.diagEnabled,
+                            physicalMemoryMB: Int(
+                                ProcessInfo.processInfo.physicalMemory
+                                / 1_048_576),
+                            imageFileCount: self.lastCandidate?
+                                .subdirCounts["img"]
+                                ?? UserDefaults.standard.integer(
+                                    forKey: "lastImageFileCount"),
+                            previousTermination:
+                                self.previousTerminationReason)
+                        self.webView.evaluateJavaScript(
+                            bootstrap + "\n" + js
+                        ) { [weak self] result2, error2 in
+                            self?.recordNativeDiagnostic(
+                                "audio JS ack #\(seq) nudge " +
+                                "\(index + 1) retry-after-reinject " +
+                                "result=" +
+                                "\(String(describing: result2)) " +
+                                "error=" +
+                                "\(String(describing: error2))")
+                        }
                     }
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) {

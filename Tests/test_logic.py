@@ -263,7 +263,7 @@ def main():
     swift_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "..", "RMPlayer", "GameViewController.swift")
     swift = open(swift_path, encoding="utf-8").read()
-    m = re.search(r'func bootstrapJS\(fps: Bool, lowRes: Bool, diag: Bool,.*?previousTermination: String\) -> String \{\s*"""(.*?)"""',
+    m = re.search(r'func bootstrapJS\(fps: Bool, lowRes: Bool, diag: Bool,.*?previousTermination: String\) -> String \{.*?#\"\"\"(.*?)\"\"\"#',
                   swift, re.S)
     check("bootstrapJS template found", m is not None)
     check("fps/lowRes persisted keys", '"fpsEnabled"' in swift
@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.12 build 13 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.12;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 13;") == 2)
+    check("version 1.13 build 14 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.13;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 14;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -406,12 +406,12 @@ const fs = require('fs');
 const template = fs.readFileSync(process.argv[2], 'utf8');
 function run(fps, lowRes, withGraphics) {
   const js = template
-    .replace('\\(fps ? "true" : "false")', String(fps))
-    .replace('\\(lowRes ? "true" : "false")', String(lowRes))
-    .replace('\\(diag ? "true" : "false")', 'false')
-    .replace('\\(physicalMemoryMB)', '6144')
-    .replace('\\(imageFileCount)', '58000')
-    .replace('\\(previousTermination)', 'webcontent-killed');
+    .replace('\\#(fps ? "true" : "false")', String(fps))
+    .replace('\\#(lowRes ? "true" : "false")', String(lowRes))
+    .replace('\\#(diag ? "true" : "false")', 'false')
+    .replace('\\#(physicalMemoryMB)', '6144')
+    .replace('\\#(imageFileCount)', '58000')
+    .replace('\\#(previousTermination)', 'webcontent-killed');
   const listeners = {}, intervals = [];
   let rafCb = null, now = 0;
   const body = { children: [], appendChild(el) { el.parentNode = this; this.children.push(el); },
@@ -690,12 +690,12 @@ eval(script);
 const fs = require('fs');
 const vorbis = fs.readFileSync(process.argv[2], 'utf8');
 const bootstrap = fs.readFileSync(process.argv[3], 'utf8')
-  .replace('\\(fps ? "true" : "false")', 'false')
-  .replace('\\(lowRes ? "true" : "false")', 'false')
-  .replace('\\(diag ? "true" : "false")', 'true')
-  .replace('\\(physicalMemoryMB)', '6144')
-  .replace('\\(imageFileCount)', '58000')
-  .replace('\\(previousTermination)', 'webcontent-killed');
+  .replace('\\#(fps ? "true" : "false")', 'false')
+  .replace('\\#(lowRes ? "true" : "false")', 'false')
+  .replace('\\#(diag ? "true" : "false")', 'true')
+  .replace('\\#(physicalMemoryMB)', '6144')
+  .replace('\\#(imageFileCount)', '58000')
+  .replace('\\#(previousTermination)', 'webcontent-killed');
 global.window = globalThis;
 const winListeners = {}, docListeners = {};
 global.addEventListener = (t, f) => { (winListeners[t] = winListeners[t] || []).push(f); };
@@ -1389,6 +1389,114 @@ setTimeout(() => {
             check("cheat actions logged to diagnostics",
                   any("cheat: 金钱" in m_ for m_ in r["diag"])
                   and any("开关 1" in m_ for m_ in r["diag"]))
+
+    # --- injected JS segments: raw-string + syntax + execution ---
+    # Root cause 2026-12-30: bootstrap was the only injected
+    # script in a PLAIN Swift multiline string; its JS split('\n')
+    # became a literal newline inside a JS string -> SyntaxError
+    # for the whole bootstrap (missing __rmResumeAudio/__rmKey/
+    # __rmSetFps on device). Guard: every injected segment must
+    # be a raw #""" string, pass node --check as Swift emits it,
+    # and run in a fake DOM to its completion marker.
+    import subprocess as _sp, tempfile as _tf
+    seg_files = {
+        "bootstrap": ("GameViewController.swift", True),
+        "vorbis": ("VorbisAudioJS.swift", False),
+        "save-bridge": ("SaveBridge.swift", False),
+        "cheat": ("CheatMenuJS.swift", False),
+    }
+    check("bootstrap raw string + wrapped segments + audio retry",
+          '#"""' in swift and "bootstrap ok" in swift
+          and "bootstrap FAIL" in swift
+          and "wrappedScript" in swift
+          and "__rmScriptOK" in swift
+          and "retry-after-reinject" in swift)
+    for seg_name, (fname, is_boot) in seg_files.items():
+        src = open(os.path.join(os.path.dirname(swift_path), fname),
+                   encoding="utf-8").read()
+        mm = re.search(r'#"""(.*?)"""#', src, re.S)
+        check(f"segment {seg_name}: raw string found", mm is not None)
+        if not mm:
+            continue
+        body = mm.group(1)
+        if is_boot:
+            body = (body.replace('\\#(fps ? "true" : "false")', 'false')
+                        .replace('\\#(lowRes ? "true" : "false")', 'false')
+                        .replace('\\#(diag ? "true" : "false")', 'false')
+                        .replace('\\#(physicalMemoryMB)', '6144')
+                        .replace('\\#(imageFileCount)', '58000')
+                        .replace('\\#(previousTermination)', 'unknown'))
+        with _tf.TemporaryDirectory() as td:
+            jf = os.path.join(td, seg_name + ".js")
+            open(jf, "w", encoding="utf-8").write(body)
+            chk = _sp.run(["node", "--check", jf],
+                          capture_output=True, text=True, timeout=30)
+            check(f"segment {seg_name}: node --check",
+                  chk.returncode == 0)
+            har = os.path.join(td, "run.js")
+            open(har, "w", encoding="utf-8").write(r'''
+const fs = require('fs');
+global.window = globalThis;
+const rootEl = { children: [],
+  appendChild(el){ el.parentNode = this; this.children.push(el); },
+  removeChild(el){ this.children = this.children.filter(c => c !== el); } };
+global.document = { body: null, documentElement: rootEl, head: rootEl,
+  querySelector: () => null, querySelectorAll: () => [],
+  createElement: () => ({ style: {}, textContent: '', children: [],
+    appendChild(c){ this.children.push(c); },
+    addEventListener(){}, setAttribute(){} }),
+  addEventListener(){}, dispatchEvent(){ return true; } };
+global.addEventListener = () => {};
+global.dispatchEvent = () => true;
+global.localStorage = { _d: {},
+  getItem(k){ return k in this._d ? this._d[k] : null; },
+  setItem(k, v){ this._d[k] = String(v); },
+  removeItem(k){ delete this._d[k]; }, clear(){ this._d = {}; },
+  key(i){ return Object.keys(this._d)[i] || null; },
+  get length(){ return Object.keys(this._d).length; } };
+global.webkit = { messageHandlers: {
+  rmSave: { postMessage(){} }, rmAudio: { postMessage(){} },
+  rmCopyLog: { postMessage(){} } } };
+global.navigator = { userAgent: 'node' };
+global.location = { href: 'rmgame://game/index.html' };
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {};
+const logs = [];
+global.__rmDiag = (m) => logs.push(String(m));
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const wrapped = "(function(){ try {\n" + src + "\n" +
+  "window.__rmScriptOK = window.__rmScriptOK || {}; " +
+  "window.__rmScriptOK['seg'] = true; " +
+  "} catch (e) { window.__rmScriptErrors = " +
+  "String((e && e.stack) || e); } })();";
+eval(wrapped);
+console.log(JSON.stringify({ ok: !!(global.__rmScriptOK || {}).seg,
+  err: global.__rmScriptErrors || null,
+  resume: typeof global.__rmResumeAudio,
+  key: typeof global.__rmKey, setFps: typeof global.__rmSetFps,
+  setDiag: typeof global.__rmSetDiag,
+  cheat: typeof global.__rmOpenCheatMenu,
+  bootOK: !!global.__rmBootstrapOK }));
+process.exit(0);
+''')
+            run = _sp.run(["node", har, jf], capture_output=True,
+                          text=True, timeout=30)
+            check(f"segment {seg_name}: fake-DOM execution",
+                  run.returncode == 0)
+            if run.returncode == 0:
+                out = json.loads(run.stdout.strip().splitlines()[-1])
+                check(f"segment {seg_name}: marker, no error",
+                      out["ok"] and not out["err"])
+                if seg_name == "bootstrap":
+                    check("bootstrap defines resume/key/overlay fns",
+                          out["resume"] == "function"
+                          and out["key"] == "function"
+                          and out["setFps"] == "function"
+                          and out["setDiag"] == "function"
+                          and out["bootOK"])
+                if seg_name == "cheat":
+                    check("cheat defines opener",
+                          out["cheat"] == "function")
 
     print(f"\n{len(fails)} failures" if fails else "\nALL PASS")
     return 1 if fails else 0
