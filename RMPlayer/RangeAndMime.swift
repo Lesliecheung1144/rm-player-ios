@@ -78,6 +78,73 @@ enum RangeAndMime {
         }
     }
 
+    // MARK: - Empty-name audio
+
+    /// True when a request asks for an audio file with an empty
+    /// basename: "audio/me/.ogg", ".m4a", ".ogg_", ".rpgmvo", or a
+    /// whitespace-only stem. Games/plugins sometimes play a track
+    /// whose name was never set; the engine then fetches the empty
+    /// name, 404s, and blocks on its Retry dialog every frame
+    /// (observed 2026-12-30). The scheme handler answers these
+    /// with silence instead. Only the empty stem matches: a normal
+    /// missing file ("audio/me/Fanfare.ogg") still 404s so real
+    /// missing assets stay visible, and non-audio empty names
+    /// (".png") are untouched.
+    static func isEmptyNameAudioFile(_ name: String) -> Bool {
+        let base = (name as NSString).lastPathComponent
+        let ext = (base as NSString).pathExtension.lowercased()
+        let audioExts: Set<String> = [
+            "ogg", "oga", "m4a", "mp3", "wav", "aac", "opus", "flac",
+            "ogg_", "m4a_", "mp3_", "wav_", "rpgmvo", "rpgmvm"
+        ]
+        guard audioExts.contains(ext) else { return false }
+        let stem = (base as NSString).deletingPathExtension
+        return stem.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// A short silent WAV (0.1 s, 8 kHz mono 16-bit PCM), generated
+    /// in code so no binary asset is embedded. Served for
+    /// empty-name audio requests whatever extension was asked for:
+    /// the injected decode hook sniffs content, not extension --
+    /// non-Ogg buffers go to native decodeAudioData, which decodes
+    /// WAV PCM reliably in WKWebView, so the engine's load
+    /// succeeds and playback "finishes" immediately instead of
+    /// erroring. (Encrypted variants .rpgmvo/.ogg_ still get this
+    /// plain WAV; a decryption plugin would mangle it, but the JS
+    /// empty-name guard stops those plays before any fetch, and
+    /// plain silence is no worse than the 404 it replaces.)
+    static func silentWAVData() -> Data {
+        let sampleRate = 8000
+        let frames = sampleRate / 10 // 0.1 s
+        let dataBytes = frames * 2 // mono, 16-bit
+        var data = Data()
+        data.reserveCapacity(44 + dataBytes)
+        func appendString(_ s: String) { data.append(Data(s.utf8)) }
+        func appendUInt32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        func appendUInt16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        appendString("RIFF")
+        appendUInt32(UInt32(36 + dataBytes))
+        appendString("WAVE")
+        appendString("fmt ")
+        appendUInt32(16) // fmt chunk size
+        appendUInt16(1) // PCM
+        appendUInt16(1) // mono
+        appendUInt32(UInt32(sampleRate))
+        appendUInt32(UInt32(sampleRate * 2)) // byte rate
+        appendUInt16(2) // block align
+        appendUInt16(16) // bits per sample
+        appendString("data")
+        appendUInt32(UInt32(dataBytes))
+        data.append(Data(count: dataBytes)) // zero samples = silence
+        return data
+    }
+
     // MARK: - Path safety
 
     /// Splits a URL path into safe relative components.

@@ -80,6 +80,23 @@ final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
                     body: body)
             return
         }
+        // Empty-name audio (audio/me/.ogg and friends): the game
+        // asked to play a track with no name set. Answer 200 with
+        // generated silence so the engine load succeeds and moves
+        // on, instead of a 404 that blocks on its Retry dialog
+        // every frame. Second layer behind the JS AudioManager
+        // empty-name guard, for direct createBuffer/fetch callers.
+        // Normal missing files still fall through to the 404 below.
+        if let last = parts.last,
+           RangeAndMime.isEmptyNameAudioFile(last) {
+            let body = RangeAndMime.silentWAVData()
+            respond(task: task, url: url, status: 200,
+                    headers: ["Content-Type": "audio/wav",
+                              "Content-Length": "\(body.count)",
+                              "Cache-Control": "no-store"],
+                    body: body)
+            return
+        }
         guard var fileURL = resolve(parts: parts, under: root)
                 ?? resolveAudioFallback(parts: parts, under: root) else {
             fail(task, code: 404)

@@ -1082,7 +1082,7 @@ final class GameViewController: UIViewController,
         try {
           var am = window.AudioManager;
           if (am && typeof am.playBgm === 'function' &&
-              !am.playBgm.__rmWrapped) {
+              !am.playBgm.__rmFallbackWrapped) {
             var origPlay = am.playBgm;
             var wrappedPlay = function(bgm, pos) {
               if (__rmFallbackBgm &&
@@ -1093,6 +1093,13 @@ final class GameViewController: UIViewController,
               return origPlay.apply(this, arguments);
             };
             wrappedPlay.__rmWrapped = true;
+            wrappedPlay.__rmFallbackWrapped = true;
+            // Preserve the empty-name guard marker (compat shim
+            // below) so its poll does not wrap us again and the
+            // two wrappers stack alternately every second.
+            if (origPlay.__rmEmptyNameGuarded) {
+              wrappedPlay.__rmEmptyNameGuarded = true;
+            }
             am.playBgm = wrappedPlay;
             if (!__rmPlayBgmHooked) {
               __rmPlayBgmHooked = true;
@@ -2148,6 +2155,67 @@ final class GameViewController: UIViewController,
               wrappedSave.__rmWrapped = true;
               stm.save = wrappedSave;
             }
+          } else { pending = true; }
+        } catch (e) {}
+        try {
+          // Empty-name audio guard (device log 2026-12-30 v1.22):
+          // a game/plugin repeatedly played an ME with an empty
+          // name, the engine fetched audio/me/.ogg, got a 404 and
+          // blocked on its Retry dialog every frame. An empty
+          // track name means "nothing to play": skip it here
+          // instead of letting it reach the loader. Normal names
+          // pass through untouched (this/arguments preserved), so
+          // audio-recovery replay of the current BGM is unaffected.
+          // The scheme handler also answers empty-name audio
+          // requests with silence as a second layer for direct
+          // createBuffer callers. Generic MV/MZ compat.
+          var am = window.AudioManager;
+          if (am) {
+            if (!window.__rmEmptyAudioSkips) {
+              window.__rmEmptyAudioSkips = {};
+            }
+            [['playBgm', 'stopBgm'], ['playBgs', 'stopBgs'],
+             ['playMe', 'stopMe'], ['playSe', null]]
+              .forEach(function(pair) {
+              var fnName = pair[0], stopName = pair[1];
+              var orig = am[fnName];
+              if (typeof orig !== 'function') {
+                pending = true;
+                return;
+              }
+              if (orig.__rmEmptyNameGuarded) return;
+              var wrapped = function(audio) {
+                var name = audio && audio.name;
+                if (typeof name !== 'string' ||
+                    name.trim() === '') {
+                  var skips = window.__rmEmptyAudioSkips;
+                  skips[fnName] = (skips[fnName] || 0) + 1;
+                  if (skips[fnName] === 1 ||
+                      skips[fnName] % 100 === 0) {
+                    __rmCompatLog('compat: skipped empty-name ' +
+                      'AudioManager.' + fnName + ' x' +
+                      skips[fnName] + ' (aggregated)', 'warn');
+                  }
+                  // Empty BGM/BGS/ME means "no track": stop the
+                  // current one like the engine would, instead
+                  // of leaving it playing. SE just skips.
+                  if (stopName &&
+                      typeof am[stopName] === 'function') {
+                    try { am[stopName](); } catch (e2) {}
+                  }
+                  return undefined;
+                }
+                return orig.apply(this, arguments);
+              };
+              wrapped.__rmEmptyNameGuarded = true;
+              wrapped.__rmWrapped = true;
+              // Preserve the fallback-supersede marker so that
+              // hook does not wrap us again (see playBgm hook).
+              if (orig.__rmFallbackWrapped) {
+                wrapped.__rmFallbackWrapped = true;
+              }
+              am[fnName] = wrapped;
+            });
           } else { pending = true; }
         } catch (e) {}
         return pending;

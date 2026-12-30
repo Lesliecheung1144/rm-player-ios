@@ -93,6 +93,26 @@ def is_cheat_menu_file(name):
     base = os.path.basename(name).lower()
     return "cheat" in base or base.startswith("zzz_")
 
+# --- mirror of RangeAndMime.isEmptyNameAudioFile / silentWAVData ---
+EMPTY_AUDIO_EXTS = {"ogg", "oga", "m4a", "mp3", "wav", "aac", "opus",
+                    "flac", "ogg_", "m4a_", "mp3_", "wav_",
+                    "rpgmvo", "rpgmvm"}
+def is_empty_name_audio(name):
+    base = os.path.basename(name)
+    stem, dot, ext = base.rpartition(".")
+    return bool(dot) and ext.lower() in EMPTY_AUDIO_EXTS \
+        and stem.strip() == ""
+
+def silent_wav():
+    import struct
+    rate, frames = 8000, 800
+    data_bytes = frames * 2
+    header = (b"RIFF" + struct.pack("<I", 36 + data_bytes) + b"WAVE"
+              + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate,
+                                      rate * 2, 2, 16)
+              + b"data" + struct.pack("<I", data_bytes))
+    return header + b"\x00" * data_bytes
+
 def strip_cheat_scripts(html):
     stripped = []
     def repl(m):
@@ -274,9 +294,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.22 build 23 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.22;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 23;") == 2)
+    check("version 1.23 build 24 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.23;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 24;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -1553,6 +1573,139 @@ module.exports = {
               _r["compatCallerLogged"] is True
               and _r["bypassCallerLogged"] is True
               and _r["bypassLogsAdded"] <= 2)
+    # v1.23 empty-name audio: native mirror + static wiring
+    check("v1.23 empty-name audio: .ogg/.m4a/.ogg_/.rpgmvo/blank stem",
+          is_empty_name_audio("audio/me/.ogg")
+          and is_empty_name_audio(".m4a")
+          and is_empty_name_audio("me/.ogg_")
+          and is_empty_name_audio("bgm/.rpgmvo")
+          and is_empty_name_audio("se/ .wav")
+          and is_empty_name_audio("me/.OGG"))
+    check("v1.23 empty-name audio: normal/missing/non-audio untouched",
+          not is_empty_name_audio("audio/me/Fanfare.ogg")
+          and not is_empty_name_audio("a.b.ogg")
+          and not is_empty_name_audio(".png")
+          and not is_empty_name_audio("ogg")
+          and not is_empty_name_audio("audio/me/"))
+    import io as _io, wave as _wave
+    _w = _wave.open(_io.BytesIO(silent_wav()))
+    check("v1.23 silent WAV: valid PCM, 0.1s mono 8kHz, all zero",
+          _w.getnchannels() == 1 and _w.getframerate() == 8000
+          and _w.getsampwidth() == 2 and _w.getnframes() == 800
+          and set(_w.readframes(800)) == {0}
+          and len(silent_wav()) == 44 + 1600)
+    check("v1.23 native wiring: RangeAndMime + handler silence layer",
+          "isEmptyNameAudioFile" in range_swift
+          and "silentWAVData" in range_swift
+          and '"RIFF"' in range_swift and '"WAVE"' in range_swift
+          and "isEmptyNameAudioFile" in scheme_swift
+          and "silentWAVData" in scheme_swift)
+    check("v1.23 JS guard wiring + fallback marker preservation",
+          "__rmEmptyNameGuarded" in swift
+          and "skipped empty-name" in swift
+          and "__rmFallbackWrapped" in swift
+          and "origPlay.__rmEmptyNameGuarded" in swift
+          and "orig.__rmFallbackWrapped" in swift)
+    # Node harness: run the exact compat-install block from the shell
+    _cs = swift.index("function __rmCompatLog")
+    _ce = swift.index("var __rmCompatTries")
+    _compat = swift[_cs:_ce]
+    import subprocess as _sp3, tempfile as _tf3
+    _harness3 = r"""
+const fs = require('fs');
+global.window = globalThis;
+const logs = [];
+global.__rmDiagLog = function(m) { logs.push(String(m)); };
+function makeAM() {
+  const calls = [], stops = {stopBgm:0, stopBgs:0, stopMe:0};
+  const am = { _calls: calls, _stops: stops };
+  ['playBgm','playBgs','playMe','playSe'].forEach(function(fn) {
+    am[fn] = function(audio, pos) {
+      calls.push(fn + ':' + (audio && audio.name) + ':' + pos +
+                 ':this=' + (this === am));
+      return fn + '-ret';
+    };
+  });
+  Object.keys(stops).forEach(function(fn) {
+    am[fn] = function() { stops[fn]++; };
+  });
+  return am;
+}
+global.AudioManager = makeAM();
+eval(fs.readFileSync(process.argv[2], 'utf8'));
+const out = {};
+__rmInstallCompat();
+const wrappedOnce = AudioManager.playMe;
+__rmInstallCompat(); __rmInstallCompat();
+out.noStacking = AudioManager.playMe === wrappedOnce;
+// Aggregated logging: 250 empty SE plays -> logs at 1/100/200 only
+for (let i = 0; i < 250; i++) AudioManager.playSe({name: ''});
+out.seSkipLogs = logs.filter(m =>
+  m.indexOf('skipped empty-name AudioManager.playSe') >= 0).length;
+out.seOrigCalls = AudioManager._calls.filter(c =>
+  c.indexOf('playSe:') === 0).length;
+// Empty variants skipped for every play method
+const proxyName = new Proxy(function() {}, {
+  get: function(t, p) {
+    if (p === Symbol.toPrimitive) return function() { return ''; };
+    return undefined;
+  }
+});
+const empties = [null, undefined, {}, {name: ''}, {name: '   '},
+                 {name: proxyName}, {name: 123}];
+['playBgm','playBgs','playMe','playSe'].forEach(function(fn) {
+  empties.forEach(function(a) { AudioManager[fn](a); });
+});
+out.emptyOrigCalls = AudioManager._calls.length;
+out.stops = AudioManager._stops;
+// Normal names pass through with this/arguments and return value
+out.bgmRet = AudioManager.playBgm({name: 'Title'}, 5);
+AudioManager.playBgs({name: 'Rain'});
+AudioManager.playMe({name: 'Fanfare'});
+AudioManager.playSe({name: 'Cursor'});
+out.normalCalls = AudioManager._calls;
+// Fallback marker preserved when guard wraps an already-hooked fn
+const am2 = makeAM();
+am2.playBgm.__rmFallbackWrapped = true;
+global.AudioManager = am2;
+__rmInstallCompat();
+out.fallbackMarkerKept = am2.playBgm.__rmFallbackWrapped === true &&
+  am2.playBgm.__rmEmptyNameGuarded === true;
+am2.playBgm({name: ''});
+out.am2EmptySkipped = am2._calls.length === 0 && am2._stops.stopBgm === 1;
+console.log(JSON.stringify(out));
+"""
+    with _tf3.TemporaryDirectory() as _td3:
+        _cf = os.path.join(_td3, "compat.js")
+        _hf3 = os.path.join(_td3, "harness.js")
+        open(_cf, "w", encoding="utf-8").write(_compat)
+        open(_hf3, "w", encoding="utf-8").write(_harness3)
+        _proc3 = _sp3.run(["node", _hf3, _cf],
+                           capture_output=True, text=True, timeout=30)
+    check("v1.23 empty-audio harness runs", _proc3.returncode == 0)
+    if _proc3.returncode == 0:
+        _r3 = json.loads(_proc3.stdout.strip().splitlines()[-1])
+        check("v1.23 guard: repeat install does not stack",
+              _r3["noStacking"] is True)
+        check("v1.23 guard: 250 empty SE aggregated to 3 logs, "
+              "orig never called",
+              _r3["seSkipLogs"] == 3 and _r3["seOrigCalls"] == 0)
+        check("v1.23 guard: empty/blank/proxy/null names skipped "
+              "for playBgm/Bgs/Me/Se, BGM/BGS/ME stopped",
+              _r3["emptyOrigCalls"] == 0
+              and _r3["stops"] == {"stopBgm": 7, "stopBgs": 7,
+                                   "stopMe": 7})
+        check("v1.23 guard: normal names pass through "
+              "(this/args/return preserved)",
+              _r3["bgmRet"] == "playBgm-ret"
+              and _r3["normalCalls"] == [
+                  "playBgm:Title:5:this=true",
+                  "playBgs:Rain:undefined:this=true",
+                  "playMe:Fanfare:undefined:this=true",
+                  "playSe:Cursor:undefined:this=true"])
+        check("v1.23 guard: fallback-supersede marker preserved",
+              _r3["fallbackMarkerKept"] is True
+              and _r3["am2EmptySkipped"] is True)
     check("orphaned save recovery: scan, richest, copy not move, meta guard",
           "recoverOrphanedSavesIfEmpty" in save_swift
           and "identity.json" in save_swift
