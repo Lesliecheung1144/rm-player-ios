@@ -505,6 +505,109 @@ final class GameViewController: UIViewController,
           return false;
         }
       }
+
+      // v1.15: recovery chain completed, verify isPlaying=true,
+      // route=Speaker, yet inaudible on device, and the volume
+      // chain lines never appeared because early-return paths
+      // gave native a nil ack. Now every path acks, and after a
+      // force restart we MEASURE actual output: tap the master
+      // gain with an AnalyserNode (tap only, not to destination,
+      // so no double audio) and sample peak for ~1.2s. Peak ~0
+      // while the engine claims playing = plugin gain chain /
+      // routing is eating the signal; then a shell-owned player
+      // decodes the current BGM itself and plays it straight to
+      // destination, bypassing the plugin chain entirely.
+      var __rmFallbackBgm = null;
+      function __rmStopFallbackBgm(why) {
+        if (!__rmFallbackBgm) return;
+        try { __rmFallbackBgm.source.stop(); } catch (e) {}
+        try { __rmFallbackBgm.source.disconnect(); } catch (e) {}
+        __rmDiagLog('audio: fallback BGM stopped (' + why + ')');
+        __rmFallbackBgm = null;
+      }
+      window.__rmStartFallbackBgm = function(bgm) {
+        var ctx = __rmCollectContexts()[0];
+        if (!ctx || !bgm || !bgm.name) {
+          __rmDiagLog('audio: fallback BGM unavailable ' +
+            '(no ctx/name)', 'error');
+          return Promise.resolve(false);
+        }
+        var url = 'audio/bgm/' + encodeURIComponent(bgm.name) +
+          '.m4a';
+        __rmDiagLog('audio: fallback BGM fetching ' + url);
+        return fetch(url).then(function(r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.arrayBuffer();
+        }).then(function(data) {
+          return ctx.decodeAudioData(data);
+        }).then(function(buffer) {
+          __rmStopFallbackBgm('restart');
+          var src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.loop = true;
+          var gain = ctx.createGain();
+          gain.gain.value = 0.9;
+          src.connect(gain);
+          gain.connect(ctx.destination);
+          src.start(0);
+          __rmFallbackBgm = { source: src, gain: gain,
+                              name: bgm.name };
+          __rmDiagLog('audio: fallback BGM playing name=' +
+            bgm.name + ' (direct to destination)');
+          return true;
+        }).catch(function(e) {
+          __rmDiagLog('audio: fallback BGM FAIL ' + e, 'error');
+          return false;
+        });
+      };
+      function __rmSampleOutputPeak(done) {
+        var ctx = __rmCollectContexts()[0];
+        var master = window.WebAudio &&
+          WebAudio._masterGainNode;
+        if (!ctx || !master || !ctx.createAnalyser) {
+          __rmDiagLog('audio: output peak unavailable ' +
+            '(no ctx/master/analyser)', 'warn');
+          done(null);
+          return;
+        }
+        var analyser;
+        try {
+          analyser = ctx.createAnalyser();
+          analyser.fftSize = 2048;
+          master.connect(analyser);
+        } catch (e) {
+          __rmDiagLog('audio: analyser tap FAIL ' + e, 'warn');
+          done(null);
+          return;
+        }
+        var buf = new Float32Array(analyser.fftSize);
+        var peak = 0, samples = 0;
+        var iv = setInterval(function() {
+          try {
+            if (analyser.getFloatTimeDomainData) {
+              analyser.getFloatTimeDomainData(buf);
+            } else {
+              var bytes = new Uint8Array(analyser.fftSize);
+              analyser.getByteTimeDomainData(bytes);
+              for (var i = 0; i < bytes.length; i++) {
+                buf[i] = (bytes[i] - 128) / 128;
+              }
+            }
+            for (var j = 0; j < buf.length; j++) {
+              var a = Math.abs(buf[j]);
+              if (a > peak) peak = a;
+            }
+          } catch (e) {}
+          if (++samples >= 12) {
+            clearInterval(iv);
+            try { master.disconnect(analyser); } catch (e) {}
+            __rmDiagLog('audio: output peak=' +
+              peak.toFixed(4) + ' over 1.2s');
+            done(peak);
+          }
+        }, 100);
+      }
+      window.__rmSampleOutputPeak = __rmSampleOutputPeak;
       function __rmVerifyBgm(gen, alreadyForced) {
         var delay = (typeof window.__rmVerifyDelayMs === 'number')
           ? window.__rmVerifyDelayMs : 1000;
@@ -525,6 +628,29 @@ final class GameViewController: UIViewController,
             __rmDiagLog('audio: verify BGM name=' +
               am._currentBgm.name + ' isPlaying=' + playing);
             __rmVolumeChain('verify');
+            if (playing === true) {
+              var bgmCopy = {};
+              for (var k2 in am._currentBgm) {
+                bgmCopy[k2] = am._currentBgm[k2];
+              }
+              __rmSampleOutputPeak(function(peak) {
+                if (peak !== null && peak < 0.001 &&
+                    !__rmFallbackBgm) {
+                  __rmDiagLog('audio: engine playing but ' +
+                    'output silent (peak=' + peak.toFixed(4) +
+                    '); starting fallback player', 'error');
+                  try {
+                    if (typeof am.stopBgm === 'function') {
+                      am.stopBgm();
+                    }
+                  } catch (e) {}
+                  // stopBgm may clear _currentBgm; restore so
+                  // the engine still knows the current track.
+                  am._currentBgm = bgmCopy;
+                  window.__rmStartFallbackBgm(bgmCopy);
+                }
+              });
+            }
             if (playing === false && !alreadyForced) {
               if (__rmForceRestartBgm('verify-not-playing')) {
                 __rmVerifyBgm(gen, true);
@@ -541,6 +667,34 @@ final class GameViewController: UIViewController,
           __rmRecoveryActive = false;
         }, delay);
       }
+
+      // Engine starting a BGM itself supersedes the fallback
+      // player (avoid double audio on track change).
+      var __rmPlayBgmHooked = false;
+      setInterval(function() {
+        try {
+          var am = window.AudioManager;
+          if (am && typeof am.playBgm === 'function' &&
+              !am.playBgm.__rmWrapped) {
+            var origPlay = am.playBgm;
+            var wrappedPlay = function(bgm, pos) {
+              if (__rmFallbackBgm &&
+                  (!bgm || bgm.name !== __rmFallbackBgm.name)) {
+                __rmStopFallbackBgm('engine playBgm ' +
+                  (bgm && bgm.name));
+              }
+              return origPlay.apply(this, arguments);
+            };
+            wrappedPlay.__rmWrapped = true;
+            am.playBgm = wrappedPlay;
+            if (!__rmPlayBgmHooked) {
+              __rmPlayBgmHooked = true;
+              __rmDiagLog('audio: hooked AudioManager.playBgm ' +
+                '(fallback supersede)');
+            }
+          }
+        } catch (e) {}
+      }, 1000);
       function __rmScheduleReplay(gen, hadResumeFailure) {
         __rmNotifyNativeActivate();
         var delay = (typeof window.__rmReplayDelayMs === 'number')
@@ -770,7 +924,8 @@ final class GameViewController: UIViewController,
             Date.now() - __rmBootAt < 10000) {
           __rmDiagLog('audio resume (' + reason +
             ') skipped (startup grace)');
-          return;
+          return 'ack' + (seq ? ' #' + seq : '') + ' ' + reason +
+            ' skipped-startup-grace';
         }
         // Dedupe bursts, but never swallow a signal that arrives
         // after a failed/exhausted recovery: only an in-flight
@@ -783,7 +938,8 @@ final class GameViewController: UIViewController,
             Date.now() - __rmRecoveryStartedAt < 4000) {
           __rmDiagLog('audio resume (' + reason +
             ') skipped duplicate (recovery in flight)');
-          return;
+          return 'ack' + (seq ? ' #' + seq : '') + ' ' + reason +
+            ' skipped-duplicate';
         }
         if (__rmRecoveryActive && !manual) {
           __rmDiagLog('audio resume (' + reason +
@@ -993,10 +1149,11 @@ final class GameViewController: UIViewController,
             // Pixi v4/v5: GC_MAX_IDLE is seconds a texture may sit
             // unused before GC (default 3600). 60s keeps sequence
             // frames from piling up across scene changes.
+            var gcIdle = __rmImageFileCount >= 10000 ? 10 : 60;
             if (typeof PIXI.settings.GC_MAX_IDLE === 'number' &&
-                PIXI.settings.GC_MAX_IDLE > 60) {
-              PIXI.settings.GC_MAX_IDLE = 60;
-              notes.push('PIXI GC_MAX_IDLE=60');
+                PIXI.settings.GC_MAX_IDLE > gcIdle) {
+              PIXI.settings.GC_MAX_IDLE = gcIdle;
+              notes.push('PIXI GC_MAX_IDLE=' + gcIdle);
             }
             if (PIXI.settings.GC_MODE !== undefined &&
                 window.PIXI.GC_MODES &&
@@ -1010,14 +1167,18 @@ final class GameViewController: UIViewController,
           var gc = renderer && (renderer.textureGC ||
                                 renderer.textureGarbageCollector);
           if (gc) {
-            if (typeof gc.maxIdle === 'number' && gc.maxIdle > 60) {
-              gc.maxIdle = 60;
-              notes.push('renderer textureGC.maxIdle=60');
+            var gcIdle2 = __rmImageFileCount >= 10000 ? 10 : 60;
+            if (typeof gc.maxIdle === 'number' &&
+                gc.maxIdle > gcIdle2) {
+              gc.maxIdle = gcIdle2;
+              notes.push('renderer textureGC.maxIdle=' + gcIdle2);
             }
+            var gcCheck = __rmImageFileCount >= 10000 ? 60 : 600;
             if (typeof gc.checkCountMax === 'number' &&
-                gc.checkCountMax > 600) {
-              gc.checkCountMax = 600;
-              notes.push('renderer textureGC.checkCountMax=600');
+                gc.checkCountMax > gcCheck) {
+              gc.checkCountMax = gcCheck;
+              notes.push('renderer textureGC.checkCountMax=' +
+                         gcCheck);
             }
           }
         } catch (e) {
@@ -1157,9 +1318,181 @@ final class GameViewController: UIViewController,
           ') freed=' + freed);
         return freed;
       };
+
+      // v1.15: still jetsam-killed 3x with a 3M-pixel cache cap
+      // -- the peak is concurrent decode, not steady cache.
+      // Sequence/preload plugins fire hundreds of loadBitmap at
+      // once; each decoded PNG is MBs before cache truncation
+      // ever runs. Limit in-flight loads to 4 with a queue
+      // (placeholder Bitmap handed back immediately, fields
+      // copied in when the real load runs, load listeners
+      // preserved), and downsample oversized bitmaps (>1024px
+      // edge) in our load listener, which registers before the
+      // caller's, so sprites are built from the smaller canvas.
+      var __rmImgActive = 0, __rmImgQueue = [];
+      var __rmImgMaxConcurrent = 4;
+      window.__rmImgQueueStats = function() {
+        return { active: __rmImgActive,
+                 queued: __rmImgQueue.length };
+      };
+      function __rmDownsampleBitmap(bitmap) {
+        try {
+          if (__rmImageFileCount < 10000) return;
+          var w = bitmap.width, h = bitmap.height;
+          if (!w || !h || Math.max(w, h) <= 1024) return;
+          if (!bitmap._canvas ||
+              typeof document.createElement !== 'function') return;
+          var scale = 1024 / Math.max(w, h);
+          var nw = Math.max(1, Math.round(w * scale));
+          var nh = Math.max(1, Math.round(h * scale));
+          var canvas = document.createElement('canvas');
+          canvas.width = nw; canvas.height = nh;
+          var ctx2 = canvas.getContext &&
+            canvas.getContext('2d');
+          if (!ctx2 || !ctx2.drawImage) return;
+          ctx2.drawImage(bitmap._canvas, 0, 0, nw, nh);
+          bitmap._canvas = canvas;
+          bitmap._context = ctx2;
+          bitmap._image = canvas;
+          bitmap._dirty = true;
+          if (bitmap._baseTexture) {
+            try {
+              bitmap._baseTexture.width = nw;
+              bitmap._baseTexture.height = nh;
+              if (bitmap._baseTexture.update) {
+                bitmap._baseTexture.update();
+              }
+            } catch (e) {}
+          }
+          __rmDiagLog('memory: downsampled bitmap ' + w + 'x' +
+            h + ' -> ' + nw + 'x' + nh);
+        } catch (e) {
+          __rmDiagLog('memory: downsample FAIL ' + e, 'warn');
+        }
+      }
+      function __rmInstallImageQueue() {
+        try {
+          var im = window.ImageManager;
+          if (!im || typeof im.loadBitmap !== 'function' ||
+              im.loadBitmap.__rmWrapped) return;
+          var origLoadBitmap = im.loadBitmap;
+          var wrapped = function() {
+            var args = arguments, self = this;
+            if (__rmImgActive >= __rmImgMaxConcurrent &&
+                window.Bitmap) {
+              var placeholder;
+              try { placeholder = new Bitmap(1, 1); }
+              catch (e) { placeholder = null; }
+              if (placeholder) {
+                if (__rmImgQueue.length === 0) {
+                  __rmDiagLog('memory: image load queue ' +
+                    'engaged (max ' + __rmImgMaxConcurrent +
+                    ' concurrent)');
+                }
+                __rmImgQueue.push({ placeholder: placeholder,
+                                    args: args, self: self });
+                return placeholder;
+              }
+            }
+            return __rmRunImageLoad(origLoadBitmap, self, args,
+                                    null);
+          };
+          wrapped.__rmWrapped = true;
+          wrapped.__rmOrig = origLoadBitmap;
+          im.loadBitmap = wrapped;
+          __rmDiagLog('memory: hooked ImageManager.loadBitmap ' +
+            '(max ' + __rmImgMaxConcurrent + ' concurrent)');
+        } catch (e) {
+          __rmDiagLog('memory: image queue hook FAIL ' + e,
+                      'warn');
+        }
+      }
+      function __rmRunImageLoad(orig, self, args, placeholder) {
+        __rmImgActive++;
+        var bitmap;
+        try {
+          bitmap = orig.apply(self, args);
+        } catch (e) {
+          __rmImgActive--;
+          __rmPumpImageQueue(orig);
+          throw e;
+        }
+        var done = false;
+        function finish() {
+          if (done) return;
+          done = true;
+          __rmDownsampleBitmap(bitmap);
+          if (placeholder) {
+            var listeners = placeholder._loadListeners || [];
+            try {
+              for (var k in bitmap) {
+                if (k !== '_loadListeners') {
+                  placeholder[k] = bitmap[k];
+                }
+              }
+            } catch (e) {}
+            placeholder._loadListeners = listeners;
+            listeners.slice().forEach(function(fn) {
+              try { fn(placeholder); } catch (e) {}
+            });
+          }
+          __rmImgActive--;
+          __rmPumpImageQueue(orig);
+        }
+        if (bitmap && typeof bitmap.addLoadListener ===
+            'function') {
+          bitmap.addLoadListener(finish);
+          // Error path: MV sets _loadingState='error' and may
+          // not call load listeners; poll briefly so a failed
+          // image cannot wedge the queue.
+          var polls = 0;
+          var iv = setInterval(function() {
+            polls++;
+            if (done || polls > 100 ||
+                (bitmap._loadingState === 'error')) {
+              clearInterval(iv);
+              if (!done) finish();
+            }
+          }, 100);
+        } else {
+          finish();
+        }
+        return placeholder || bitmap;
+      }
+      function __rmPumpImageQueue(orig) {
+        while (__rmImgActive < __rmImgMaxConcurrent &&
+               __rmImgQueue.length) {
+          var job = __rmImgQueue.shift();
+          __rmRunImageLoad(orig, job.self, job.args,
+                           job.placeholder);
+        }
+      }
+      // JS heap visibility (WKWebView may not expose
+      // performance.memory; log once either way).
+      var __rmHeapLogged = false;
+      setInterval(function() {
+        try {
+          if (window.performance && performance.memory &&
+              performance.memory.usedJSHeapSize) {
+            __rmDiagLog('memory: JS heap used=' +
+              Math.round(performance.memory.usedJSHeapSize /
+                         1048576) + 'MB limit=' +
+              Math.round((performance.memory
+                .jsHeapSizeLimit || 0) / 1048576) + 'MB' +
+              ' imgActive=' + __rmImgActive +
+              ' imgQueued=' + __rmImgQueue.length);
+            __rmHeapLogged = true;
+          } else if (!__rmHeapLogged) {
+            __rmHeapLogged = true;
+            __rmDiagLog('memory: performance.memory ' +
+              'unavailable in this WebView');
+          }
+        } catch (e) {}
+      }, 10000);
       setInterval(function() {
         __rmInstallMemoryGuard();
         __rmInstallSceneMemoryHooks();
+        __rmInstallImageQueue();
       }, 1000);
 
       // ---- Engine error capture + plugin compat shims ----
@@ -1377,11 +1710,51 @@ final class GameViewController: UIViewController,
         });
         var inputState = 'no-Input';
         try {
-          if (window.Input && Input._currentState && name) {
-            (states[name] || [name]).forEach(function(n) {
-              Input._currentState[n] = down;
-            });
-            inputState = 'Input.' + name + '=' + down;
+          if (window.Input && name) {
+            // v1.15 root cause: directions worked (isPressed
+            // reads _currentState) but confirm/cancel/menu did
+            // not -- isTriggered/isRepeated key off
+            // _latestButton + _pressedTime, which only
+            // Input._onKeyDown sets. Writing _currentState
+            // alone never triggers. So call the engine handler
+            // directly with a synthetic event object (plugins
+            // may ignore untrusted dispatched events), then set
+            // the fields explicitly as belt and braces.
+            var primary = keys[0];
+            var ev = { keyCode: primary[2], which: primary[2],
+                       key: primary[0], code: primary[1],
+                       preventDefault: function() {},
+                       stopPropagation: function() {} };
+            if (down && typeof Input._onKeyDown === 'function') {
+              try { Input._onKeyDown(ev); } catch (e3) {
+                __rmDiagLog('virtual key _onKeyDown FAIL ' + e3,
+                            'warn');
+              }
+            }
+            if (!down && typeof Input._onKeyUp === 'function') {
+              try { Input._onKeyUp(ev); } catch (e4) {
+                __rmDiagLog('virtual key _onKeyUp FAIL ' + e4,
+                            'warn');
+              }
+            }
+            if (Input._currentState) {
+              (states[name] || [name]).forEach(function(n) {
+                Input._currentState[n] = down;
+              });
+            }
+            // MV escape-compat: 'escape' satisfies isTriggered
+            // for both 'cancel' and 'menu'.
+            var latest = (name === 'menu' || name === 'escape')
+              ? 'escape' : name;
+            if (down) {
+              Input._latestButton = latest;
+              Input._pressedTime = Date.now();
+            } else if (Input._latestButton === latest ||
+                       Input._latestButton === name) {
+              Input._latestButton = null;
+            }
+            inputState = 'Input.' + name + '=' + down +
+              ' latest=' + Input._latestButton;
           }
         } catch (err2) {
           inputState = 'Input FAIL ' + err2;

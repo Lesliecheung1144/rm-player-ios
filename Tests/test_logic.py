@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.14 build 15 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.14;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 15;") == 2)
+    check("version 1.15 build 16 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.15;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 16;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -409,6 +409,21 @@ def main():
           and "loadMapData" in swift
           and "__rmClearAudioCaches" in swift
           and "Scene_Map" in swift)
+    check("virtual keys: _onKeyDown + _latestButton (isTriggered)",
+          "_onKeyDown" in swift and "_latestButton" in swift
+          and "_pressedTime" in swift)
+    check("audio: ack all paths + analyser peak + fallback player",
+          "skipped-startup-grace" in swift
+          and "skipped-duplicate" in swift
+          and "__rmSampleOutputPeak" in swift
+          and "output peak=" in swift
+          and "__rmStartFallbackBgm" in swift
+          and "fallback BGM playing" in swift)
+    check("memory: image queue + downsample + heap log",
+          "__rmInstallImageQueue" in swift
+          and "__rmImgMaxConcurrent = 4" in swift
+          and "__rmDownsampleBitmap" in swift
+          and "performance.memory" in swift)
     check("overlay toggles: ack + bootstrap fallback + documentElement",
           "setOverlay" in swift and "missing" in swift
           and "__rmBootstrapInstalled" in swift
@@ -481,7 +496,21 @@ function run(fps, lowRes, withGraphics) {
     global.__rmSetFps(false);
     out.divCountAfterOff = fpsDivs().length;
   }
-  global.Input = { _currentState: {} };
+  global.Input = { _currentState: {}, _latestButton: null,
+    _pressedTime: 0,
+    keyMapper: {13:'ok',90:'ok',32:'ok',88:'cancel',27:'escape',
+                38:'up',40:'down',16:'shift'},
+    _onKeyDown(e) { const b = this.keyMapper[e.keyCode];
+      if (b) { this._currentState[b] = true;
+               this._latestButton = b;
+               this._pressedTime = Date.now(); } },
+    _onKeyUp(e) { const b = this.keyMapper[e.keyCode];
+      if (b) { this._currentState[b] = false;
+               if (this._latestButton === b)
+                 this._latestButton = null; } },
+    isTriggered(n) { return this._latestButton === n ||
+      ((n === 'cancel' || n === 'menu') &&
+       this._latestButton === 'escape'); } };
   out.keyDownAck = global.__rmKey('keydown', 'ArrowUp', 'ArrowUp', 38, 'up');
   out.inputUpHeld = global.Input._currentState.up;
   out.keyUpAck = global.__rmKey('keyup', 'ArrowUp', 'ArrowUp', 38, 'up');
@@ -489,6 +518,9 @@ function run(fps, lowRes, withGraphics) {
   global.__dispatched = [];
   out.okAck = global.__rmKey('keydown', 'z', 'KeyZ', 90, 'ok');
   out.okStates = [global.Input._currentState.ok, global.Input._currentState.z];
+  out.okTriggered = global.Input.isTriggered('ok');
+  out.okLatest = global.Input._latestButton;
+  out.okPressedTime = global.Input._pressedTime > 0;
   out.okCodes = global.__dispatched.filter(d => d[0] === 'doc').map(d => d[2]);
   global.__rmKey('keyup', 'z', 'KeyZ', 90, 'ok');
   out.okAfterUp = global.Input._currentState.ok;
@@ -498,6 +530,7 @@ function run(fps, lowRes, withGraphics) {
                       global.Input._currentState.escape,
                       global.Input._currentState.menu];
   out.cancelCodes = global.__dispatched.filter(d => d[0] === 'doc').map(d => d[2]);
+  out.cancelTriggered = global.Input.isTriggered('cancel');
   global.__rmKey('keyup', 'x', 'KeyX', 88, 'cancel');
   out.inputUpAfter = global.Input._currentState.up;
   out.dispatched = global.__dispatched;
@@ -508,6 +541,44 @@ function run(fps, lowRes, withGraphics) {
   const diagDivs = body.children.filter(c => c.innerHTML);
   out.diagPlaceholder = diagDivs.length ? diagDivs[diagDivs.length-1].innerHTML : '';
   global.__rmSetDiag(false);
+  // image load queue: max 4 concurrent
+  let imgStarted = 0; const imgPending = [];
+  global.Bitmap = class { constructor(w, h) {
+      this.width = w; this.height = h; this._loadListeners = []; }
+    addLoadListener(fn) { this._loadListeners.push(fn); } };
+  global.ImageManager = { loadBitmap(folder, name) {
+      imgStarted++;
+      const b = new global.Bitmap(100, 100);
+      b._name = name; imgPending.push(b); return b; } };
+  intervals.forEach(f => { try { f(); } catch (e) {} });
+  const placeholders = [];
+  for (let i = 0; i < 6; i++)
+    placeholders.push(global.ImageManager.loadBitmap('img/', 'p' + i));
+  out.imgStartedAtCap = imgStarted;
+  out.imgQueueStats = global.__rmImgQueueStats();
+  // complete first load -> queue pumps one more
+  imgPending[0]._loadListeners.slice().forEach(fn => fn(imgPending[0]));
+  out.imgStartedAfterPump = imgStarted;
+  // fallback BGM player: direct to destination
+  out.fallbackResult = null;
+  const fakeCtx = { state: 'running', destination: { id: 'dest' },
+    createBufferSource() { return { buffer: null, loop: false,
+      connectedTo: null,
+      connect(n) { this.connectedTo = n; },
+      disconnect() {}, start() { this.started = true; },
+      stop() {} }; },
+    createGain() { return { gain: { value: 0 },
+      connectedTo: null,
+      connect(n) { this.connectedTo = n; } }; },
+    decodeAudioData(data) { return Promise.resolve({}); } };
+  global.WebAudio = { _context: fakeCtx,
+    _masterGainNode: { gain: { value: 1 },
+      connect() {}, disconnect() {} } };
+  global.fetch = (url) => Promise.resolve({ ok: true,
+    arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) });
+  out.fallbackPromise = global.__rmStartFallbackBgm(
+    { name: 'Title', volume: 90 }).then(ok => {
+      out.fallbackResult = ok; });
   intervals.forEach(f => { try { f(); } catch (e) {} });
   if (withGraphics) {
     out.rendererResolution = global.Graphics._renderer.resolution;
@@ -515,10 +586,12 @@ function run(fps, lowRes, withGraphics) {
   }
   return out;
 }
-console.log(JSON.stringify({
-  lowResOn: run(true, true, true),
-  lowResOff: run(false, false, false),
-}));
+const rOn = run(true, true, true);
+const rOff = run(false, false, false);
+Promise.resolve(rOn.fallbackPromise).then(() => {
+  delete rOn.fallbackPromise; delete rOff.fallbackPromise;
+  console.log(JSON.stringify({ lowResOn: rOn, lowResOff: rOff }));
+});
 '''
         import subprocess, tempfile
         with tempfile.TemporaryDirectory() as td:
@@ -561,6 +634,17 @@ console.log(JSON.stringify({
                   ["doc", "keydown", 38] in on["arrowDispatched"]
                   and ["win", "keydown", 38] in on["arrowDispatched"]
                   and ["doc", "keyup", 38] in on["arrowDispatched"])
+            check("confirm key triggers isTriggered (latestButton)",
+                  on["okTriggered"] is True
+                  and on["okLatest"] == "ok"
+                  and on["okPressedTime"] is True
+                  and on["cancelTriggered"] is True)
+            check("image load queue caps concurrency at 4 + pumps",
+                  on["imgStartedAtCap"] == 4
+                  and on["imgQueueStats"]["queued"] == 2
+                  and on["imgStartedAfterPump"] == 5)
+            check("fallback BGM player plays direct to destination",
+                  on["fallbackResult"] is True)
             check("overlay toggles ack + show immediately",
                   on["fpsAck"] == "fps on"
                   and on["fpsDivsAfterToggle"] >= 1
@@ -1089,8 +1173,8 @@ eval(bootstrap);
                   and "direct save ok key=RPG File1" in msgs)
             check("memory guard caps image cache + pixi GC (huge img)",
                   r["imageCacheLimit"] == 3000000
-                  and r["pixiGcIdle"] == 60
-                  and r["textureGcIdle"] == 60
+                  and r["pixiGcIdle"] == 10
+                  and r["textureGcIdle"] == 10
                   and "memory guard:" in msgs
                   and "previous termination=webcontent-killed" in msgs)
             check("clear image caches: request queue + truncate + texture GC",

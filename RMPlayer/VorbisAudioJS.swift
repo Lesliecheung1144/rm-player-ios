@@ -55,7 +55,7 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
         t: performance.now() / 1000, level: level || 'info',
         msg: String(msg).slice(0, 1000)
       });
-      if (window.__rmDiagLog.length > 200) window.__rmDiagLog.shift();
+      if (window.__rmDiagLog.length > 400) window.__rmDiagLog.shift();
       if (window.__rmRenderDiag) window.__rmRenderDiag();
     } catch (e) {}
   };
