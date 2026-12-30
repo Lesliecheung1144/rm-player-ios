@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.20 build 21 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.20;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 21;") == 2)
+    check("version 1.21 build 22 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.21;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 22;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -1331,16 +1331,119 @@ eval(bootstrap);
           and "__rm_ls_" in save_swift
           and "identityNote" in save_swift
           and "real.clear()" not in save_swift)
-    check("MZ detect v1.20: rmmz_* listing + main.js/System.json sniff",
-          'hasPrefix("rmmz_")' in store_swift
+    check("MZ detect v1.21: detectEngine + case-insensitive + header refresh",
+          "func detectEngine" in store_swift
+          and 'hasPrefix("rmmz_")' in store_swift
           and 'hasPrefix("rpg_")' in store_swift
+          and "lowercased()" in store_swift
           and "mainJS.contains" in store_swift
-          and "advanced" in store_swift)
-    check("JSON.parse guard v1.20: [] compat + invalid aggregated",
+          and "advanced" in store_swift
+          and "refreshRestoredDiagnostics" in swift
+          and "detectEngine(root: root" in swift)
+    check("JSON.parse guard v1.21: compat proxy + invalid aggregated",
           "__rmJsonParseGuard" in swift
-          and "JSON.parse empty input -> []" in swift
-          and "return [];" in swift
+          and "__rmMakeCompatRoot" in swift
+          and "__rmMakeCompatValue" in swift
+          and "JSON.parse empty input -> compat" in swift
           and "__rmJsonInvalidCount % 100" in swift)
+    # Node: simulate WindowBackImage / ProgressText plugin usage
+    # against the exact guard block extracted from the shell.
+    _gs = swift.index("if (!window.__rmJsonParseGuard)")
+    _ge = swift.index("window.__rmDiag('shell: previous termination='")
+    _guard = swift[_gs:swift.rindex("if (window.__rmDiag)", _gs, _ge)]
+    import subprocess as _sp2, tempfile as _tf2
+    _harness = r"""
+const fs = require('fs');
+global.window = globalThis;
+global.__rmDiag = function() {};
+eval(fs.readFileSync(process.argv[2], 'utf8'));
+const out = {};
+const list = JSON.parse('');
+out.isArray = Array.isArray(list);
+out.length0 = list.length;
+out.stringifyRoot = JSON.stringify(list);
+// WindowBackImage: forEach over struct list, field .replace
+let count = 0, font = null;
+list.forEach(function(data) {
+  count++;
+  font = data.FontFace.replace(/\..*/, '');
+});
+out.forEachCount = count;
+out.font = font;
+// ProgressText: unshift/push on the parsed value
+const progress = JSON.parse(undefined);
+progress.unshift('');
+out.afterUnshift = progress.length;
+out.firstIsEmpty = progress[0] === '';
+progress.push('x');
+out.afterPush = progress.length;
+let seen = 0;
+progress.forEach(function() { seen++; });
+out.realForEachCount = seen;
+// Arbitrary chains, callable values, assignment read-back
+const root = JSON.parse(null);
+out.chainReplace = root.foo.bar.baz().qux.replace(/a/, 'b');
+out.chainCall = typeof root.a.b.c;
+root.Foo = 123;
+out.assigned = root.Foo;
+const el = root[0];
+el.FontFace = 'abc.ttf';
+out.assignedReplace = el.FontFace.replace(/\..*/, '');
+// Numeric / string conversion must not throw
+out.num = Number(root.Count);
+out.mul = root.Count * 2;
+out.unary = +root.Count;
+out.plusOne = root.Count + 1;
+out.str = String(root.Name);
+out.template = `${root.Name}x`;
+out.upper = root.Name.toUpperCase();
+out.split = root.Name.split(',');
+out.stringifyNested = JSON.stringify(root.foo);
+out.stringifyWrapped = JSON.stringify({ a: root });
+out.mapLen = root.map(function(d) { return d.FontFace; }).length;
+out.spreadLen = [...root].length;
+out.keysLen = Object.keys(root).length;
+out.valid = JSON.parse('{"a":[1,2]}').a[1];
+try { JSON.parse('opponentsUnit'); out.invalidThrew = false; }
+catch (e) { out.invalidThrew = true; }
+Promise.resolve(root).then(function(v) {
+  out.notThenable = v === root;
+  console.log(JSON.stringify(out));
+});
+"""
+    with _tf2.TemporaryDirectory() as _td:
+        _gf = os.path.join(_td, "guard.js")
+        _hf = os.path.join(_td, "harness.js")
+        open(_gf, "w", encoding="utf-8").write(_guard)
+        open(_hf, "w", encoding="utf-8").write(_harness)
+        _proc = _sp2.run(["node", _hf, _gf],
+                         capture_output=True, text=True, timeout=30)
+    check("compat proxy node harness runs", _proc.returncode == 0)
+    if _proc.returncode == 0:
+        _r = json.loads(_proc.stdout.strip().splitlines()[-1])
+        check("compat root: array, length 0, stringify []",
+              _r["isArray"] is True and _r["length0"] == 0
+              and _r["stringifyRoot"] == "[]")
+        check("compat WindowBackImage: forEach data.FontFace.replace",
+              _r["forEachCount"] == 1 and _r["font"] == "")
+        check("compat ProgressText: unshift/push/forEach real entries",
+              _r["afterUnshift"] == 1 and _r["firstIsEmpty"] is True
+              and _r["afterPush"] == 2 and _r["realForEachCount"] == 2)
+        check("compat chains callable + assignment read-back",
+              _r["chainReplace"] == "" and _r["chainCall"] == "function"
+              and _r["assigned"] == 123
+              and _r["assignedReplace"] == "abc")
+        check("compat numeric/string conversion + stringify",
+              _r["num"] == 0 and _r["mul"] == 0 and _r["unary"] == 0
+              and _r["str"] == "" and _r["template"] == "x"
+              and _r["upper"] == "" and _r["split"] == [""]
+              and _r["stringifyNested"] == '""'
+              and _r["stringifyWrapped"] == '{"a":[]}')
+        check("compat map/spread one default, keys empty, valid untouched",
+              _r["mapLen"] == 1 and _r["spreadLen"] == 1
+              and _r["keysLen"] == 0 and _r["valid"] == 2
+              and _r["invalidThrew"] is True
+              and _r["notThenable"] is True)
     check("orphaned save recovery: scan, richest, copy not move, meta guard",
           "recoverOrphanedSavesIfEmpty" in save_swift
           and "identity.json" in save_swift

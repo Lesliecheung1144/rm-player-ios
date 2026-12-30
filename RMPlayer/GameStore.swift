@@ -199,39 +199,7 @@ final class GameStore {
         guard present > 0 else { return nil }
 
         let scripts = referencedScripts(in: root.appendingPathComponent("index.html"))
-        var engine = "未知"
-        if scripts.contains(where: { $0.contains("rmmz_") }) { engine = "MZ" }
-        else if scripts.contains(where: { $0.contains("rpg_") }) { engine = "MV" }
-        else {
-            // MZ index.html often references only main.js, which
-            // loads the core scripts itself; judge by the core
-            // files actually present in js/.
-            let jsDir = root.appendingPathComponent("js", isDirectory: true)
-            let jsNames = (try? fm.contentsOfDirectory(
-                atPath: jsDir.path)) ?? []
-            if jsNames.contains(where: { $0.hasPrefix("rmmz_") }) {
-                engine = "MZ"
-            } else if jsNames.contains(where: { $0.hasPrefix("rpg_") }) {
-                engine = "MV"
-            } else {
-                // Core files may be renamed/obfuscated; sniff
-                // main.js (MZ lists rmmz_* script URLs there) and
-                // data/System.json (MZ-only "advanced" block).
-                let mainJS = (try? String(
-                    contentsOf: jsDir.appendingPathComponent("main.js"),
-                    encoding: .utf8)) ?? ""
-                let systemJSON = (try? String(
-                    contentsOf: root.appendingPathComponent(
-                        "data/System.json"),
-                    encoding: .utf8)) ?? ""
-                if mainJS.contains("rmmz_") ||
-                    systemJSON.contains("\"advanced\"") {
-                    engine = "MZ"
-                } else if mainJS.contains("rpg_") {
-                    engine = "MV"
-                }
-            }
-        }
+        let engine = detectEngine(root: root, scripts: scripts)
 
         var score = present * 20
         if root.lastPathComponent.lowercased() == "www" { score += 40 }
@@ -245,6 +213,49 @@ final class GameStore {
                              coreScripts: scripts,
                              subdirCounts: counts,
                              score: score)
+    }
+
+    /// Engine judgement for a game root. index.html scripts
+    /// first; MZ index.html often references only main.js, so
+    /// fall back to the core files present in js/ (case-
+    /// insensitive: some packs ship RMMZ_*.js), then sniff
+    /// main.js / data/System.json. Also called on relaunch to
+    /// refresh the persisted diagnostics header: restoreGameRoot
+    /// bypasses discovery, so a header written by an older shell
+    /// version (engine unknown) otherwise stuck forever even
+    /// after detection improved (device 2026-12-30 v1.20).
+    func detectEngine(root: URL, scripts: [String]) -> String {
+        let fm = FileManager.default
+        let lowered = scripts.map { $0.lowercased() }
+        if lowered.contains(where: { $0.contains("rmmz_") }) {
+            return "MZ"
+        }
+        if lowered.contains(where: { $0.contains("rpg_") }) {
+            return "MV"
+        }
+        let jsDir = root.appendingPathComponent("js", isDirectory: true)
+        let jsNames = ((try? fm.contentsOfDirectory(
+            atPath: jsDir.path)) ?? []).map { $0.lowercased() }
+        if jsNames.contains(where: { $0.hasPrefix("rmmz_") }) {
+            return "MZ"
+        }
+        if jsNames.contains(where: { $0.hasPrefix("rpg_") }) {
+            return "MV"
+        }
+        let mainJS = (try? String(
+            contentsOf: jsDir.appendingPathComponent("main.js"),
+            encoding: .utf8)) ?? ""
+        let systemJSON = (try? String(
+            contentsOf: root.appendingPathComponent("data/System.json"),
+            encoding: .utf8)) ?? ""
+        if mainJS.contains("rmmz_") ||
+            systemJSON.contains("\"advanced\"") {
+            return "MZ"
+        }
+        if mainJS.contains("rpg_") {
+            return "MV"
+        }
+        return "未知"
     }
 
     /// Script file names referenced by index.html (src="...js").

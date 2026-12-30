@@ -128,6 +128,7 @@ final class GameViewController: UIViewController,
         if let root = GameStore.shared.restoreGameRoot(),
            FileManager.default.fileExists(
                atPath: root.appendingPathComponent("index.html").path) {
+            refreshRestoredDiagnostics(root: root)
             startGame(root: root)
         } else {
             showImport(message: nil)
@@ -286,30 +287,245 @@ final class GameViewController: UIViewController,
       // Plugin empty-parameter guard: some plugins JSON.parse a
       // parameter that is empty/missing in web mode and the whole
       // game dies at boot (device 2026-12-30 MZ game:
-      // PANDA_ProgressTextWindow JSON Parse error Unexpected EOF).
-      // Empty/undefined/null/whitespace -> [] with rate-limited
-      // warn; valid JSON untouched; invalid JSON still throws
-      // (and is logged) so real data corruption stays visible.
+      // PANDA_ProgressTextWindow JSON Parse error Unexpected EOF;
+      // then ProgressText.unshift on {} in v1.19, then
+      // WindowBackImage data.FontFace.replace on [] in v1.20).
+      // Missing parameters have no single safe shape: plugins
+      // expect an array of structs, a struct, a string, or a
+      // number, sometimes all in one call chain. So empty input
+      // returns a universal compat proxy (below). Valid JSON is
+      // untouched; invalid JSON still throws (aggregated log) so
+      // real data corruption stays visible.
       if (!window.__rmJsonParseGuard) {
         window.__rmJsonParseGuard = true;
         var __rmNativeJsonParse = JSON.parse;
         var __rmJsonEmptyWarns = 0;
         var __rmJsonInvalidCount = 0;
+        var __rmCompatStringMethods = {
+          replace: 1, replaceAll: 1, split: 1, trim: 1,
+          trimStart: 1, trimEnd: 1, toUpperCase: 1,
+          toLowerCase: 1, charAt: 1, charCodeAt: 1,
+          codePointAt: 1, substring: 1, substr: 1, slice: 1,
+          indexOf: 1, lastIndexOf: 1, includes: 1,
+          startsWith: 1, endsWith: 1, match: 1, matchAll: 1,
+          search: 1, padStart: 1, padEnd: 1, repeat: 1,
+          concat: 1, normalize: 1, localeCompare: 1,
+          toFixed: 1, toPrecision: 1, toExponential: 1
+        };
+        var __rmCompatIterMethods = {
+          forEach: 1, map: 1, filter: 1, find: 1,
+          findIndex: 1, some: 1, every: 1, reduce: 1,
+          reduceRight: 1
+        };
+        // Nested compat value: a callable Proxy. Any property
+        // access returns another compat value, so chains like
+        // data.FontFace.replace(...) and data.foo.bar() cannot
+        // throw; string methods delegate to '', numeric
+        // conversion is 0, string conversion is '', and
+        // JSON.stringify yields "". 'then' is undefined so the
+        // value is never mistaken for a Promise. Iteration and
+        // forEach/map yield exactly one default element, while
+        // length stays 0: iteration consumers get a default
+        // struct to read fields from, length-check consumers
+        // still see "no entries" and use their own defaults.
+        var __rmMakeCompatValue = function() {
+          var store = {};
+          var children = {};
+          var element = null;
+          var returnValue = null;
+          var elem = function() {
+            if (!element) element = __rmMakeCompatValue();
+            return element;
+          };
+          var child = function(prop) {
+            if (!children[prop]) {
+              children[prop] = __rmMakeCompatValue();
+            }
+            return children[prop];
+          };
+          var proxy = new Proxy(function() {}, {
+            apply: function() {
+              if (!returnValue) {
+                returnValue = __rmMakeCompatValue();
+              }
+              return returnValue;
+            },
+            construct: function() {
+              if (!returnValue) {
+                returnValue = __rmMakeCompatValue();
+              }
+              return returnValue;
+            },
+            get: function(target, prop) {
+              if (prop === 'then') return undefined;
+              if (prop === Symbol.toPrimitive) {
+                return function(hint) {
+                  return hint === 'number' ? 0 : '';
+                };
+              }
+              if (prop === Symbol.iterator) {
+                return function() {
+                  var done = false;
+                  return { next: function() {
+                    if (done) return { done: true };
+                    done = true;
+                    return { value: elem(), done: false };
+                  } };
+                };
+              }
+              if (prop === Symbol.toStringTag) return 'Object';
+              if (typeof prop === 'symbol') return undefined;
+              if (prop === 'prototype') return target.prototype;
+              if (Object.prototype.hasOwnProperty.call(store, prop)) {
+                return store[prop];
+              }
+              if (prop === 'toString' || prop === 'valueOf') {
+                return function() { return ''; };
+              }
+              if (prop === 'toJSON') {
+                return function() { return ''; };
+              }
+              if (prop === 'length') return 0;
+              if (prop === 'name') return '';
+              if (__rmCompatIterMethods[prop]) {
+                return function() {
+                  return [elem()][prop].apply([elem()], arguments);
+                };
+              }
+              if (prop === 'slice' || prop === 'concat') {
+                return function() { return [elem()]; };
+              }
+              if (prop === 'join') {
+                return function() { return ''; };
+              }
+              if (prop === 'includes') {
+                return function() { return false; };
+              }
+              if (prop === 'indexOf' || prop === 'lastIndexOf') {
+                return function() { return -1; };
+              }
+              if (prop === 'push' || prop === 'unshift') {
+                return function() { return 1; };
+              }
+              if (prop === 'pop' || prop === 'shift') {
+                return function() { return elem(); };
+              }
+              if (__rmCompatStringMethods[prop]) {
+                return function() {
+                  var fn = ''[prop];
+                  return typeof fn === 'function'
+                    ? fn.apply('', arguments) : '';
+                };
+              }
+              if (/^(0|[1-9][0-9]*)$/.test(prop)) return elem();
+              return child(prop);
+            },
+            set: function(target, prop, value) {
+              store[prop] = value;
+              return true;
+            },
+            has: function(target, prop) {
+              return prop !== 'then';
+            }
+          });
+          return proxy;
+        };
+        // Root compat value: a real Array (Array.isArray passes,
+        // unshift/push/forEach/length behave) wrapped in a
+        // Proxy. length is honestly 0 and JSON.stringify is
+        // "[]", but iteration/forEach/map over the empty root
+        // yield one default element so struct-field reads in
+        // the callback (data.FontFace.replace) cannot throw.
+        // Arbitrary property access returns a nested compat
+        // value; assignments are stored and read back.
+        var __rmMakeCompatRoot = function() {
+          var store = {};
+          var children = {};
+          var element = __rmMakeCompatValue();
+          var target = [];
+          var child = function(prop) {
+            if (!children[prop]) {
+              children[prop] = __rmMakeCompatValue();
+            }
+            return children[prop];
+          };
+          var proxy = new Proxy(target, {
+            get: function(t, prop) {
+              if (prop === 'then') return undefined;
+              if (prop === Symbol.toPrimitive) {
+                return function(hint) {
+                  return hint === 'number' ? 0 : '';
+                };
+              }
+              if (prop === Symbol.iterator) {
+                return function() {
+                  var items = t.length ? t.slice() : [element];
+                  return items[Symbol.iterator]();
+                };
+              }
+              if (prop === Symbol.toStringTag) return 'Array';
+              if (typeof prop === 'symbol') return undefined;
+              if (prop === 'length') return t.length;
+              if (Object.prototype.hasOwnProperty.call(store, prop)) {
+                return store[prop];
+              }
+              if (prop === 'toString' || prop === 'valueOf') {
+                return function() { return ''; };
+              }
+              if (prop === 'toJSON') {
+                return function() { return t.slice(); };
+              }
+              if (/^(0|[1-9][0-9]*)$/.test(prop)) {
+                var idx = Number(prop);
+                return idx < t.length ? t[idx] : element;
+              }
+              if (t.length === 0 && __rmCompatIterMethods[prop]) {
+                return function() {
+                  return [element][prop].apply([element], arguments);
+                };
+              }
+              if (typeof Array.prototype[prop] === 'function') {
+                return function() {
+                  return Array.prototype[prop].apply(proxy, arguments);
+                };
+              }
+              if (__rmCompatStringMethods[prop]) {
+                return function() {
+                  var fn = ''[prop];
+                  return typeof fn === 'function'
+                    ? fn.apply('', arguments) : '';
+                };
+              }
+              return child(prop);
+            },
+            set: function(t, prop, value) {
+              if (prop === 'length') {
+                t.length = value;
+                return true;
+              }
+              if (typeof prop === 'string' &&
+                  /^(0|[1-9][0-9]*)$/.test(prop)) {
+                t[Number(prop)] = value;
+                return true;
+              }
+              store[prop] = value;
+              return true;
+            },
+            has: function(t, prop) {
+              return prop !== 'then';
+            }
+          });
+          return proxy;
+        };
         JSON.parse = function(text, reviver) {
           if (text === undefined || text === null ||
               (typeof text === 'string' && text.trim() === '')) {
             if (__rmJsonEmptyWarns < 5 && window.__rmDiag) {
               __rmJsonEmptyWarns++;
-              window.__rmDiag('JSON.parse empty input -> [] ' +
-                '(array/object-compatible plugin parameter guard)', 'warn');
+              window.__rmDiag('JSON.parse empty input -> compat ' +
+                'proxy (universal plugin parameter guard)', 'warn');
             }
-            // v1.20: return an ARRAY, not {}. Device MZ plugin
-            // expected an array (ProgressText.unshift) and died on
-            // {}. An array also satisfies object-style access:
-            // .foo is undefined, setting properties works, length/
-            // push/unshift/forEach/map all exist. It is the one
-            // value compatible with both parameter shapes.
-            return [];
+            return __rmMakeCompatRoot();
           }
           try {
             return __rmNativeJsonParse.call(JSON, text, reviver);
@@ -2330,6 +2546,37 @@ final class GameViewController: UIViewController,
             statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: importView.safeAreaLayoutGuide.trailingAnchor, constant: -24),
             statusLabel.bottomAnchor.constraint(lessThanOrEqualTo: importView.safeAreaLayoutGuide.bottomAnchor, constant: -16)
         ])
+    }
+
+    /// Relaunch restore bypasses folder discovery, so the
+    /// persisted diagnostics header can carry an outdated
+    /// engine judgement forever (device 2026-12-30: MZ game
+    /// with js/rmmz_scenes.js present still showed unknown in
+    /// v1.20 because the header was written when first picked
+    /// under an older shell). Re-detect engine + scripts from
+    /// the restored root (cheap: one js/ listing) and patch
+    /// those two header lines in place.
+    private func refreshRestoredDiagnostics(root: URL) {
+        let store = GameStore.shared
+        let scripts = store.referencedScripts(
+            in: root.appendingPathComponent("index.html"))
+        let engine = store.detectEngine(root: root, scripts: scripts)
+        let defaults = UserDefaults.standard
+        guard let saved = defaults.string(
+            forKey: "lastDiagnosticsText") else { return }
+        let scriptLine = "index.html 引用脚本：" +
+            (scripts.isEmpty ? "无" : scripts.joined(separator: ", "))
+        let lines = saved.components(separatedBy: "\n").map { line -> String in
+            if line.hasPrefix("引擎判断：") {
+                return "引擎判断：" + engine
+            }
+            if line.hasPrefix("index.html 引用脚本：") {
+                return scriptLine
+            }
+            return line
+        }
+        defaults.set(lines.joined(separator: "\n"),
+                     forKey: "lastDiagnosticsText")
     }
 
     private func showImport(message: String?) {
