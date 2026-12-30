@@ -243,11 +243,26 @@ def main():
     swift_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "..", "RMPlayer", "GameViewController.swift")
     swift = open(swift_path, encoding="utf-8").read()
-    m = re.search(r'func bootstrapJS\(fps: Bool, lowRes: Bool\) -> String \{\s*"""(.*?)"""',
+    m = re.search(r'func bootstrapJS\(fps: Bool, lowRes: Bool, diag: Bool\) -> String \{\s*"""(.*?)"""',
                   swift, re.S)
     check("bootstrapJS template found", m is not None)
     check("fps/lowRes persisted keys", '"fpsEnabled"' in swift
           and '"lowResEnabled"' in swift)
+    check("diag persisted key + menu + copy bridge",
+          '"diagEnabled"' in swift and "复制诊断日志" in swift
+          and '"rmCopyLog"' in swift and "UIPasteboard" in swift)
+    pbx = open(os.path.join(os.path.dirname(swift_path), "..",
+                            "RMPlayer.xcodeproj", "project.pbxproj"),
+               encoding="utf-8").read()
+    check("version 1.1 build 2 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.1;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 2;") == 2)
+    app_delegate = open(os.path.join(os.path.dirname(swift_path),
+                                     "AppDelegate.swift"),
+                        encoding="utf-8").read()
+    check("playback audio session (silent-switch proof)",
+          "setCategory(.playback" in app_delegate
+          and "setActive(true)" in app_delegate)
     check("low-res toggle reloads", "confirmToggleLowRes" in swift
           and "webView.reload()" in swift)
     check("canvas fit left to engine (no canvas stretch rule)",
@@ -260,7 +275,8 @@ const template = fs.readFileSync(process.argv[2], 'utf8');
 function run(fps, lowRes, withGraphics) {
   const js = template
     .replace('\\(fps ? "true" : "false")', String(fps))
-    .replace('\\(lowRes ? "true" : "false")', String(lowRes));
+    .replace('\\(lowRes ? "true" : "false")', String(lowRes))
+    .replace('\\(diag ? "true" : "false")', 'false');
   const listeners = {}, intervals = [];
   let rafCb = null, now = 0;
   const body = { children: [], appendChild(el) { el.parentNode = this; this.children.push(el); },
@@ -268,9 +284,13 @@ function run(fps, lowRes, withGraphics) {
   global.window = globalThis;
   Object.defineProperty(globalThis, 'devicePixelRatio',
     { value: 3, configurable: true, writable: true });
+  const metas = [{ name: 'viewport', content: 'width=device-width' }];
+  global.__metas = metas;
+  global.addEventListener = (t, f) => { (listeners['win:' + t] = listeners['win:' + t] || []).push(f); };
   global.document = {
     body: null, documentElement: body, head: body,
-    querySelector: () => null,
+    querySelector: () => metas[0],
+    querySelectorAll: () => metas,
     createElement: () => ({ style: {}, textContent: '', parentNode: null }),
     addEventListener: (t, f) => { (listeners[t] = listeners[t] || []).push(f); },
     dispatchEvent: () => true,
@@ -295,6 +315,7 @@ function run(fps, lowRes, withGraphics) {
   const fpsDivs = () => body.children.filter(
     c => c.style && c.style.cssText && c.style.cssText.includes('z-index'));
   out.divCount = fpsDivs().length;
+  out.viewport = global.__metas[0].content;
   if (fpsDivs().length) {
     out.css = fpsDivs()[0].style.cssText;
     // simulate ~60fps for 600ms of rAF timestamps
@@ -335,12 +356,15 @@ console.log(JSON.stringify({
             check("fps div topmost + touch-through",
                   "z-index:2147483647" in on["css"]
                   and "pointer-events:none" in on["css"])
-            check("fps inside safe area (Dynamic Island)",
-                  "env(safe-area-inset-left" in on["css"]
+            check("fps top-center (clear of Dynamic Island + menu)",
+                  "left:50%" in on["css"]
+                  and "transform:translateX(-50%)" in on["css"]
                   and "env(safe-area-inset-top" in on["css"])
             check("fps counts ~60", on["fpsText"] in ("59 FPS", "60 FPS", "61 FPS"))
             check("fps toggle off removes div", on["divCountAfterOff"] == 0)
             check("fps off by default", off["divCount"] == 0)
+            check("viewport-fit=cover forced (safe-area env works)",
+                  "viewport-fit=cover" in on["viewport"])
             check("pixi renderer dropped to 1x + logical resize",
                   on["rendererResolution"] == 1
                   and on["rendererResized"] == [816, 624])
@@ -469,6 +493,129 @@ eval(script);
                       r["callback"].startswith("ok:"))
                 check(f"non-ogg native passthrough ({mode})",
                       r["nativePassthrough"] == 48000)
+
+    # --- full diagnostics: error capture, overlay, unlock, export ---
+    if vm_ and m:
+        import subprocess, tempfile
+        harness = r"""
+const fs = require('fs');
+const vorbis = fs.readFileSync(process.argv[2], 'utf8');
+const bootstrap = fs.readFileSync(process.argv[3], 'utf8')
+  .replace('\\(fps ? "true" : "false")', 'false')
+  .replace('\\(lowRes ? "true" : "false")', 'false')
+  .replace('\\(diag ? "true" : "false")', 'true');
+global.window = globalThis;
+const winListeners = {}, docListeners = {};
+global.addEventListener = (t, f) => { (winListeners[t] = winListeners[t] || []).push(f); };
+const body = { children: [], appendChild(el) { el.parentNode = this; this.children.push(el); },
+               removeChild(el) { this.children = this.children.filter(c => c !== el); } };
+global.document = {
+  body: body, documentElement: body, head: body,
+  querySelector: () => null,
+  createElement: () => ({ style: {}, textContent: '', innerHTML: '', parentNode: null,
+                          canPlayType: t => t.includes('mp4') ? 'maybe' : '' }),
+  addEventListener: (t, f) => { (docListeners[t] = docListeners[t] || []).push(f); },
+  dispatchEvent: () => true,
+};
+global.performance = { now: () => 1234 };
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {};
+global.setInterval = () => 1; global.clearInterval = () => {};
+global.KeyboardEvent = class {};
+class FakeAudioContext {
+  constructor() { this.state = 'interrupted'; this.sampleRate = 48000;
+                  this.destination = {}; this._l = {}; }
+  addEventListener(t, f) { this._l[t] = f; }
+  resume() { this.state = 'running'; if (this._l.statechange) this._l.statechange();
+             return Promise.resolve(); }
+  createBuffer(ch, len, rate) { return { numberOfChannels: ch, length: len, sampleRate: rate,
+    copyToChannel() {}, getChannelData: () => new Float32Array(len) }; }
+  createBufferSource() { return { connect() {}, start() { global.__kicked = true; } }; }
+  decodeAudioData(data, ok, err) { const e = new Error('native no ogg');
+    if (err) err(e); return Promise.reject(e); }
+}
+global.AudioContext = FakeAudioContext;
+delete global.webkitAudioContext; delete global.OfflineAudioContext; delete global.Worker;
+global.HTMLMediaElement = class { canPlayType(t) { return t.includes('mp4') ? 'maybe' : ''; } };
+global.XMLHttpRequest = class {
+  open(method, url) { this.__u = url; }
+  addEventListener(t, f) { this.__f = f; }
+  send() { this.status = this.__u.includes('missing') ? 404 : 200;
+           this.response = new ArrayBuffer(10); if (this.__f) this.__f(); }
+};
+global.fetch = url => Promise.resolve({ status: String(url).includes('gone') ? 404 : 200 });
+eval(vorbis);
+eval(bootstrap);
+(async () => {
+  const out = {};
+  (winListeners['error'] || []).forEach(f => f({ message: 'boom', filename: 'rmgame://game/js/main.js',
+    lineno: 42, colno: 7, error: new Error('boom'), target: window }));
+  (winListeners['error'] || []).forEach(f => f({ target: { tagName: 'IMG', src: 'rmgame://game/img/pic.png' } }));
+  (winListeners['unhandledrejection'] || []).forEach(f => f({ reason: new Error('rej') }));
+  console.error('console boom'); console.warn('console careful');
+  const xhr = new XMLHttpRequest(); xhr.open('GET', 'rmgame://game/audio/bgm/missing.m4a'); xhr.send();
+  const xhr2 = new XMLHttpRequest(); xhr2.open('GET', 'rmgame://game/data/Map001.json'); xhr2.send();
+  await fetch('rmgame://game/img/gone.png');
+  const ctx = new AudioContext();
+  global.WebAudio = { _context: ctx };
+  let replayed = false;
+  global.AudioManager = { _currentBgm: { name: 'Town' }, _currentBgs: { name: '' },
+                          replayBgm() { replayed = true; }, replayBgs() {} };
+  (docListeners['touchstart'] || []).forEach(f => f());
+  await new Promise(r => setTimeout(r, 90));
+  out.ctxState = ctx.state; out.kicked = !!global.__kicked; out.replayed = replayed;
+  out.registered = (global.__rmAudioContexts || []).length;
+  const log = global.__rmDiagLog;
+  out.msgs = log.map(e => e.msg);
+  out.exportText = global.__rmDiagExport();
+  const div = body.children.find(c => c.style && c.style.cssText && c.style.cssText.includes('2147483646'));
+  out.overlayFound = !!div;
+  out.overlayHTML = div ? div.innerHTML : '';
+  out.overlayLines = div ? (div.innerHTML.match(/<div/g) || []).length : 0;
+  global.__rmSetDiag(false);
+  out.overlayHidden = div && div.style.display === 'none';
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        with tempfile.TemporaryDirectory() as td:
+            scr = os.path.join(td, "vorbis.js"); tpl = os.path.join(td, "boot.js")
+            har = os.path.join(td, "h.js")
+            open(scr, "w", encoding="utf-8").write(vm_.group(1))
+            open(tpl, "w", encoding="utf-8").write(m.group(1))
+            open(har, "w", encoding="utf-8").write(harness)
+            proc = subprocess.run(["node", har, scr, tpl],
+                                  capture_output=True, text=True, timeout=60)
+        check("diagnostics harness runs", proc.returncode == 0)
+        if proc.returncode != 0:
+            print(proc.stderr[-2000:])
+        else:
+            r = json.loads(proc.stdout.strip().splitlines()[-1])
+            msgs = " | ".join(r["msgs"])
+            check("onerror captured with file:line",
+                  "onerror: boom @ main.js:42:7" in msgs)
+            check("resource error captured", "resource FAIL <img> img/pic.png" in msgs)
+            check("unhandledrejection captured", "unhandledrejection: rej" in msgs)
+            check("console.error/warn forwarded",
+                  "console.error: console boom" in msgs
+                  and "console.warn: console careful" in msgs)
+            check("XHR 404 audio recorded", "XHR 404" in msgs and "missing.m4a" in msgs)
+            check("XHR 200 non-audio not logged", "Map001.json" not in msgs)
+            check("fetch 404 recorded", "fetch 404 img/gone.png" in msgs)
+            check("canPlayType native logged", "canPlayType native ogg=''" in msgs)
+            check("ctx registered + created logged",
+                  r["registered"] == 1 and "AudioContext created, state=interrupted" in msgs)
+            check("unlock resumes interrupted ctx", r["ctxState"] == "running")
+            check("unlock silent-buffer kick", r["kicked"])
+            check("unlock replays BGM", r["replayed"])
+            check("overlay shown with <=15 lines",
+                  r["overlayFound"] and 0 < r["overlayLines"] <= 15)
+            check("overlay colors error/warn/info",
+                  "#ff6b6b" in r["overlayHTML"] and "#ffd93d" in r["overlayHTML"]
+                  and "#ffffff" in r["overlayHTML"])
+            check("overlay toggle off hides", r["overlayHidden"])
+            check("export assembles timestamped lines",
+                  "[1.2s][error] onerror: boom" in r["exportText"]
+                  and "[info]" in r["exportText"])
 
     print(f"\n{len(fails)} failures" if fails else "\nALL PASS")
     return 1 if fails else 0

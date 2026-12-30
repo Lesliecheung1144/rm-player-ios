@@ -38,6 +38,137 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
   // MV/MZ read LOOPSTART/LOOPLENGTH comments from the raw buffer
   // themselves before decodeAudioData, so seamless BGM looping is
   // preserved as long as sampleRate/length are exact (they are).
+
+  // ---- Audio diagnostics log (overlay UI lives in bootstrap) ----
+  // Ring buffer of the last 40 events; bootstrap renders the last 12
+  // when the 音频诊断 menu toggle is on. One screenshot then shows
+  // which layer audio died at: request 404 / decode / context state.
+  // Entries: {t: seconds since load, level: info|warn|error, msg}.
+  // Hooks stay installed even when the overlay is off, but then they
+  // only push to this ring buffer (no DOM work), so cost is ~zero;
+  // keeping the backlog means enabling the overlay / copying the log
+  // after a failure still shows what happened before it was turned on.
+  window.__rmDiagLog = window.__rmDiagLog || [];
+  window.__rmDiag = function(msg, level) {
+    try {
+      window.__rmDiagLog.push({
+        t: performance.now() / 1000, level: level || 'info',
+        msg: String(msg).slice(0, 300)
+      });
+      if (window.__rmDiagLog.length > 200) window.__rmDiagLog.shift();
+      if (window.__rmRenderDiag) window.__rmRenderDiag();
+    } catch (e) {}
+  };
+  window.__rmDiagExport = function() {
+    return window.__rmDiagLog.map(function(e) {
+      return '[' + e.t.toFixed(1) + 's][' + e.level + '] ' + e.msg;
+    }).join('\n');
+  };
+
+  // ---- Global error capture (full diagnostics, not just audio) ----
+  try {
+    window.addEventListener('error', function(e) {
+      // Resource load errors (img/script/audio) bubble in capture
+      // phase with e.target set and no e.message.
+      var target = e && e.target;
+      if (target && target !== window &&
+          (target.src || target.href)) {
+        window.__rmDiag('resource FAIL <' +
+          String(target.tagName || '?').toLowerCase() + '> ' +
+          String(target.src || target.href).split('/').slice(-2).join('/'),
+          'error');
+        return;
+      }
+      var stack = '';
+      try {
+        if (e.error && e.error.stack) {
+          stack = ' | ' + String(e.error.stack).split('\n')[1] || '';
+        }
+      } catch (err) {}
+      window.__rmDiag('onerror: ' + (e.message || 'unknown') + ' @ ' +
+        String(e.filename || '').split('/').pop() + ':' +
+        (e.lineno || 0) + ':' + (e.colno || 0) + stack, 'error');
+    }, true);
+    window.addEventListener('unhandledrejection', function(e) {
+      var r = e && e.reason;
+      window.__rmDiag('unhandledrejection: ' +
+        String(r && r.message || r), 'error');
+    });
+    ['error', 'warn'].forEach(function(level) {
+      var orig = console[level];
+      if (!orig || orig.__rmDiagHooked) return;
+      var wrapped = function() {
+        try {
+          window.__rmDiag('console.' + level + ': ' +
+            Array.prototype.map.call(arguments, function(a) {
+              return a instanceof Error ? a.message : String(a);
+            }).join(' '), level === 'error' ? 'error' : 'warn');
+        } catch (e) {}
+        return orig.apply(console, arguments);
+      };
+      wrapped.__rmDiagHooked = true;
+      console[level] = wrapped;
+    });
+  } catch (e) {}
+  window.__rmAudioContexts = window.__rmAudioContexts || [];
+  window.__rmDiag('diagnostics + vorbis script loaded');
+
+  // Log audio file requests (MV/MZ load audio via XHR; some plugins
+  // use fetch). Only audio-looking URLs, status + size, so a 404 or
+  // an empty body is visible in the overlay.
+  function __rmIsAudioURL(u) {
+    return /\/audio\//i.test(u) ||
+      /\.(ogg|oga|m4a|mp3|wav|aac|opus|rpgmvo|rpgmvm|ogg_|m4a_)(\?|$)/i.test(u);
+  }
+  try {
+    var XHR = window.XMLHttpRequest;
+    if (XHR && XHR.prototype && !XHR.prototype.__rmDiagHooked) {
+      XHR.prototype.__rmDiagHooked = true;
+      var origOpen = XHR.prototype.open, origSend = XHR.prototype.send;
+      XHR.prototype.open = function(method, url) {
+        this.__rmURL = String(url || '');
+        return origOpen.apply(this, arguments);
+      };
+      XHR.prototype.send = function() {
+        var xhr = this;
+        if (xhr.__rmURL) {
+          xhr.addEventListener('loadend', function() {
+            if (xhr.status === 200 && !__rmIsAudioURL(xhr.__rmURL)) return;
+            var size = 0;
+            try {
+              size = xhr.response && xhr.response.byteLength
+                ? xhr.response.byteLength
+                : (xhr.responseText ? xhr.responseText.length : 0);
+            } catch (e) {}
+            window.__rmDiag('XHR ' + xhr.status + ' ' + size + 'B ' +
+                            xhr.__rmURL.split('/').slice(-2).join('/'),
+                            xhr.status === 200 ? 'info' : 'error');
+          });
+        }
+        return origSend.apply(this, arguments);
+      };
+    }
+    if (window.fetch && !window.__rmFetchDiagHooked) {
+      window.__rmFetchDiagHooked = true;
+      var origFetch = window.fetch;
+      window.fetch = function(input) {
+        var url = String((input && input.url) || input || '');
+        var promise = origFetch.apply(this, arguments);
+        promise.then(function(res) {
+          if (res.status !== 200 || __rmIsAudioURL(url)) {
+            window.__rmDiag('fetch ' + res.status + ' ' +
+                            url.split('/').slice(-2).join('/'),
+                            res.status === 200 ? 'info' : 'error');
+          }
+        }, function(err) {
+          window.__rmDiag('fetch FAIL ' + url.split('/').slice(-2).join('/') +
+                          ' ' + String(err && err.message || err), 'error');
+        });
+        return promise;
+      };
+    }
+  } catch (e) { window.__rmDiag('xhr/fetch hook failed: ' + e); }
+
   var __rmVorbis = __rmVorbisCoreFn();
   var __rmWorker = null, __rmWorkerBroken = false, __rmWorkerSeq = 0;
   var __rmWorkerPending = {};
@@ -151,9 +282,21 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
   function __rmDecodeOgg(ctx, data) {
     var copy = data instanceof ArrayBuffer ? data.slice(0)
       : new Uint8Array(data).buffer.slice(0);
+    var t0 = performance.now();
+    var via = 'Vorbis-Worker';
     return __rmDecodeInWorker(copy)
-      .catch(function() { return __rmDecodeOnMain(copy); })
-      .then(function(decoded) { return __rmToAudioBuffer(ctx, decoded); });
+      .catch(function(err) {
+        via = 'Vorbis-main';
+        window.__rmDiag('worker decode failed (' +
+          String(err && err.message || err) + '), retrying on main thread', 'warn');
+        return __rmDecodeOnMain(copy);
+      })
+      .then(function(decoded) {
+        window.__rmDiag('decode OK via ' + via + ' ' +
+          Math.round(performance.now() - t0) + 'ms ' +
+          decoded.sampleRate + 'Hz ch' + decoded.channels.length);
+        return __rmToAudioBuffer(ctx, decoded);
+      });
   }
 
   function __rmInstallDecodeHook(Ctor) {
@@ -165,14 +308,28 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
       var ctx = this;
       var promise;
       if (__rmIsOggVorbis(data)) {
+        window.__rmDiag('decodeAudioData: ogg vorbis ' +
+          (data.byteLength || 0) + 'B, ctx=' + ctx.state);
         promise = __rmDecodeOgg(ctx, data).catch(function(err) {
+          window.__rmDiag('vorbis decode FAIL: ' +
+            String(err && err.message || err) + '; trying native', 'error');
           // Last resort: native decoder (future iOS may support it).
-          return __rmNativeDecode(orig, ctx, data).catch(function() {
-            throw err;
-          });
+          return __rmNativeDecode(orig, ctx, data).then(function(buf) {
+            window.__rmDiag('decode OK via native (fallback)');
+            return buf;
+          }, function() { throw err; });
         });
       } else {
-        promise = __rmNativeDecode(orig, ctx, data);
+        window.__rmDiag('decodeAudioData: non-ogg ' +
+          (data && data.byteLength || 0) + 'B, native, ctx=' + ctx.state);
+        promise = __rmNativeDecode(orig, ctx, data).then(function(buf) {
+          window.__rmDiag('decode OK via native');
+          return buf;
+        }, function(err) {
+          window.__rmDiag('native decode FAIL: ' +
+            String(err && err.message || err), 'error');
+          throw err;
+        });
       }
       promise.then(function(buffer) {
         if (success) success(buffer);
@@ -212,6 +369,12 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
         !mediaProto.__rmVorbisHooked) {
       var origCanPlay = mediaProto.canPlayType;
       mediaProto.__rmVorbisHooked = true;
+      try {
+        var probe = document.createElement('audio');
+        window.__rmDiag("canPlayType native ogg='" +
+          origCanPlay.call(probe, 'audio/ogg; codecs="vorbis"') +
+          "' m4a='" + origCanPlay.call(probe, 'audio/mp4') + "'");
+      } catch (e) {}
       mediaProto.canPlayType = function(type) {
         if (type && /^(audio|application)\/ogg/i.test(type)) return 'probably';
         if (type && /^audio\/vorbis/i.test(type)) return 'probably';
@@ -219,6 +382,35 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
       };
     }
   } catch (e) {}
+  // Register every AudioContext the game creates so the bootstrap
+  // unlock handler can resume them all (MV keeps one in
+  // WebAudio._context; plugins may create more). Wrapper returns a
+  // real instance of the original constructor, prototype untouched,
+  // so the decode hook above still applies.
+  function __rmWrapAudioContext(name) {
+    var Orig = window[name];
+    if (!Orig || Orig.__rmWrapped) return;
+    function WrappedAudioContext() {
+      var ctx = new (Function.prototype.bind.apply(
+        Orig, [null].concat(Array.prototype.slice.call(arguments))))();
+      try {
+        window.__rmAudioContexts.push(ctx);
+        window.__rmDiag(name + ' created, state=' + ctx.state +
+                        ' rate=' + ctx.sampleRate);
+        if (ctx.addEventListener) {
+          ctx.addEventListener('statechange', function() {
+            window.__rmDiag(name + ' state -> ' + ctx.state);
+          });
+        }
+      } catch (e) {}
+      return ctx;
+    }
+    WrappedAudioContext.prototype = Orig.prototype;
+    WrappedAudioContext.__rmWrapped = true;
+    try { window[name] = WrappedAudioContext; } catch (e) {}
+  }
+  __rmWrapAudioContext('AudioContext');
+  __rmWrapAudioContext('webkitAudioContext');
 })();
 """#
 }

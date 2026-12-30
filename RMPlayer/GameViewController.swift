@@ -4,7 +4,8 @@ import UniformTypeIdentifiers
 
 final class GameViewController: UIViewController,
                                 UIDocumentPickerDelegate,
-                                WKNavigationDelegate {
+                                WKNavigationDelegate,
+                                WKScriptMessageHandler {
 
     private let schemeHandler = GameSchemeHandler()
     private var webView: WKWebView!
@@ -29,6 +30,11 @@ final class GameViewController: UIViewController,
     private var lowResEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "lowResEnabled") }
         set { UserDefaults.standard.set(newValue, forKey: "lowResEnabled") }
+    }
+
+    private var diagEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "diagEnabled") }
+        set { UserDefaults.standard.set(newValue, forKey: "diagEnabled") }
     }
 
     override var prefersStatusBarHidden: Bool { true }
@@ -63,6 +69,10 @@ final class GameViewController: UIViewController,
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        // JS -> native bridge for copying the diagnostics log
+        // (WKWebView clipboard access is unreliable; native pasteboard
+        // always works).
+        config.userContentController.add(self, name: "rmCopyLog")
 
         webView = WKWebView(frame: view.bounds, configuration: config)
         refreshUserScripts()
@@ -91,7 +101,8 @@ final class GameViewController: UIViewController,
                          forMainFrameOnly: true))
         controller.addUserScript(
             WKUserScript(source: Self.bootstrapJS(fps: fpsEnabled,
-                                                  lowRes: lowResEnabled),
+                                                  lowRes: lowResEnabled,
+                                                  diag: diagEnabled),
                          injectionTime: .atDocumentStart,
                          forMainFrameOnly: true))
     }
@@ -99,11 +110,12 @@ final class GameViewController: UIViewController,
     /// Injected before game scripts run: low-res DPR clamp, viewport/
     /// scroll locks, audio unlock on first touch, MZ/MV focus patch,
     /// virtual-key bridge, FPS overlay.
-    private static func bootstrapJS(fps: Bool, lowRes: Bool) -> String {
+    private static func bootstrapJS(fps: Bool, lowRes: Bool, diag: Bool) -> String {
         """
     (function() {
       var __rmFpsDefault = \(fps ? "true" : "false");
       var __rmLowRes = \(lowRes ? "true" : "false");
+      var __rmDiagDefault = \(diag ? "true" : "false");
 
       // Low-res mode: clamp devicePixelRatio to 1 before any game
       // script reads it, so canvas backing stores stay at logical
@@ -137,10 +149,32 @@ final class GameViewController: UIViewController,
       }
 
       try {
-        var meta = document.querySelector('meta[name=viewport]');
-        if (!meta) { meta = document.createElement('meta'); meta.name = 'viewport';
-                     (document.head || document.documentElement).appendChild(meta); }
-        meta.content = 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover';
+        var __rmViewportContent =
+          'width=device-width, initial-scale=1, maximum-scale=1, ' +
+          'user-scalable=no, viewport-fit=cover';
+        function __rmFixViewport() {
+          try {
+            var metas = document.querySelectorAll('meta[name=viewport]');
+            if (!metas.length) {
+              var meta = document.createElement('meta');
+              meta.name = 'viewport';
+              (document.head || document.documentElement).appendChild(meta);
+              metas = [meta];
+            }
+            for (var i = 0; i < metas.length; i++) {
+              if (metas[i].content !== __rmViewportContent) {
+                metas[i].content = __rmViewportContent;
+              }
+            }
+          } catch (e) {}
+        }
+        __rmFixViewport();
+        // The game's own viewport meta is parsed after this
+        // document-start script and would override ours (dropping
+        // viewport-fit=cover, making env(safe-area-inset-*) read 0);
+        // re-assert once parsing finishes.
+        document.addEventListener('DOMContentLoaded', __rmFixViewport);
+        window.addEventListener('load', __rmFixViewport);
         var style = document.createElement('style');
         // Canvas fit is the engine's job: MV/MZ scale their canvas
         // by min(vw/width, vh/height) and center it, so a 4:3-ish
@@ -157,13 +191,59 @@ final class GameViewController: UIViewController,
       document.addEventListener('contextmenu', function(e) { e.preventDefault(); });
       document.addEventListener('dblclick', function(e) { e.preventDefault(); });
 
+      var __rmUnlockedOnce = false;
       function unlockAudio() {
+        var contexts = [];
         try {
+          (window.__rmAudioContexts || []).forEach(function(c) {
+            if (contexts.indexOf(c) < 0) contexts.push(c);
+          });
           if (window.WebAudio && WebAudio._context &&
-              WebAudio._context.state === 'suspended') {
-            WebAudio._context.resume();
+              contexts.indexOf(WebAudio._context) < 0) {
+            contexts.push(WebAudio._context);
           }
         } catch (e) {}
+        var wasStuck = false;
+        contexts.forEach(function(ctx) {
+          try {
+            if (ctx.state !== 'running') {
+              wasStuck = true;
+              if (window.__rmDiag) {
+                window.__rmDiag('unlock: ctx state=' + ctx.state + ', resuming');
+              }
+              var p = ctx.resume();
+              if (p && p.catch) p.catch(function() {});
+            }
+            // Classic iOS unlock kick: play a silent buffer in the
+            // gesture handler so the context really starts.
+            if (!__rmUnlockedOnce && ctx.createBuffer && ctx.createBufferSource) {
+              var src = ctx.createBufferSource();
+              src.buffer = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
+              src.connect(ctx.destination);
+              src.start(0);
+            }
+          } catch (e) {}
+        });
+        if (contexts.length) __rmUnlockedOnce = true;
+        // BGM/BGS that tried to start while locked may never sound;
+        // ask the engine to replay the current tracks (MV and MZ
+        // both have replayBgm/replayBgs; guarded for plugins).
+        if (wasStuck) {
+          setTimeout(function() {
+            try {
+              var am = window.AudioManager;
+              if (am && am._currentBgm && am._currentBgm.name &&
+                  typeof am.replayBgm === 'function') {
+                if (window.__rmDiag) window.__rmDiag('unlock: replayBgm');
+                am.replayBgm();
+              }
+              if (am && am._currentBgs && am._currentBgs.name &&
+                  typeof am.replayBgs === 'function') {
+                am.replayBgs();
+              }
+            } catch (e) {}
+          }, 50);
+        }
       }
       document.addEventListener('touchstart', unlockAudio, true);
       document.addEventListener('touchend', unlockAudio, true);
@@ -202,10 +282,11 @@ final class GameViewController: UIViewController,
           if (fpsDiv) return;
           fpsDiv = document.createElement('div');
           fpsDiv.textContent = '-- FPS';
-          // Inside the safe area: in landscape the Dynamic Island
-          // sits on the left edge and would cover a corner label.
+          // Top-center: in landscape the Dynamic Island sits on the
+          // left edge and the menu button top-right; a corner label
+          // got covered on device (2026-12-30), top-center cannot be.
           fpsDiv.style.cssText = 'position:fixed;' +
-            'left:calc(env(safe-area-inset-left, 0px) + 8px);' +
+            'left:50%;transform:translateX(-50%);' +
             'top:calc(env(safe-area-inset-top, 0px) + 6px);' +
             'z-index:2147483647;pointer-events:none;' +
             'font:12px monospace;color:#7cfc00;' +
@@ -238,6 +319,55 @@ final class GameViewController: UIViewController,
         else {
           document.addEventListener('DOMContentLoaded', function() {
             window.__rmSetFps(true);
+          });
+        }
+      }
+      // Full diagnostics overlay: last 15 log entries (errors red,
+      // warnings yellow, info white), safe-area corner, touch-through.
+      // Log capture itself lives in the vorbis/diagnostics script
+      // (window.__rmDiagLog ring buffer, 200 entries); this is only
+      // the renderer, so turning it off costs nothing.
+      var diagDiv = null, diagOn = false;
+      function diagEscape(t) {
+        return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+      }
+      window.__rmRenderDiag = function() {
+        if (!diagOn || !diagDiv) return;
+        var log = window.__rmDiagLog || [];
+        var lines = log.slice(-15).map(function(e) {
+          var color = e.level === 'error' ? '#ff6b6b'
+                    : e.level === 'warn' ? '#ffd93d' : '#ffffff';
+          var text = '[' + e.t.toFixed(1) + 's] ' + e.msg;
+          if (text.length > 110) text = text.slice(0, 110) + '…';
+          return '<div style="color:' + color + '">' +
+                 diagEscape(text) + '</div>';
+        });
+        diagDiv.innerHTML = lines.join('');
+      };
+      window.__rmSetDiag = function(on) {
+        diagOn = !!on;
+        if (diagOn) {
+          if (!diagDiv) {
+            diagDiv = document.createElement('div');
+            diagDiv.style.cssText = 'position:fixed;' +
+              'left:calc(env(safe-area-inset-left, 0px) + 8px);' +
+              'top:50%;transform:translateY(-50%);' +
+              'max-width:62vw;z-index:2147483646;pointer-events:none;' +
+              'font:10px/1.45 monospace;background:rgba(0,0,0,0.55);' +
+              'padding:4px 7px;border-radius:5px;word-break:break-all;';
+            (document.body || document.documentElement).appendChild(diagDiv);
+          }
+          diagDiv.style.display = 'block';
+          window.__rmRenderDiag();
+        } else if (diagDiv) {
+          diagDiv.style.display = 'none';
+        }
+      };
+      if (__rmDiagDefault) {
+        if (document.body) { window.__rmSetDiag(true); }
+        else {
+          document.addEventListener('DOMContentLoaded', function() {
+            window.__rmSetDiag(true);
           });
         }
       }
@@ -512,6 +642,19 @@ final class GameViewController: UIViewController,
                 completionHandler: nil)
         })
         alert.addAction(UIAlertAction(
+            title: diagEnabled ? "关闭诊断日志" : "开启诊断日志",
+            style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.diagEnabled.toggle()
+            let on = self.diagEnabled ? "true" : "false"
+            self.webView.evaluateJavaScript(
+                "window.__rmSetDiag && window.__rmSetDiag(\(on));",
+                completionHandler: nil)
+        })
+        alert.addAction(UIAlertAction(title: "复制诊断日志", style: .default) { [weak self] _ in
+            self?.copyDiagnosticsLog()
+        })
+        alert.addAction(UIAlertAction(
             title: lowResEnabled ? "关闭低清模式" : "开启低清模式",
             style: .default) { [weak self] _ in
             self?.confirmToggleLowRes()
@@ -575,6 +718,33 @@ final class GameViewController: UIViewController,
             }
         })
         present(alert, animated: true)
+    }
+
+    /// Asks JS for the full log text; the reply arrives via the
+    /// rmCopyLog message handler, which prepends shell/game info and
+    /// puts it on the native pasteboard.
+    private func copyDiagnosticsLog() {
+        webView.evaluateJavaScript(
+            "window.webkit && window.webkit.messageHandlers.rmCopyLog" +
+            ".postMessage(window.__rmDiagExport ? window.__rmDiagExport() : '');",
+            completionHandler: nil)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == "rmCopyLog" else { return }
+        let log = message.body as? String ?? ""
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
+            as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"]
+            as? String ?? "?"
+        let gameInfo = UserDefaults.standard.string(
+            forKey: "lastDiagnosticsText") ?? "（无游戏诊断信息）"
+        let header = "RM 播放器 v\(version) (\(build)) 诊断日志\n" +
+                     gameInfo + "\n----\n"
+        UIPasteboard.general.string = header + (log.isEmpty ? "（日志为空）" : log)
+        simpleAlert(title: "已复制诊断日志",
+                    message: "完整日志已复制到剪贴板，粘贴发给 Muse 即可。")
     }
 
     private func simpleAlert(title: String, message: String) {
