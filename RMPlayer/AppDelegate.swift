@@ -5,6 +5,111 @@ import UIKit
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
 
+    /// Background audio keep-alive player (v1.18). Device
+    /// evidence through v1.17: after backgrounding, the
+    /// WebAudio destination route dies (context running,
+    /// force restart + fallback direct-to-destination,
+    /// output peak still 0) and neither a native session
+    /// hard reset nor the fallback player revives it; only
+    /// a page reload does. Prevention over rescue: while
+    /// backgrounded, loop a near-silent native tone so iOS
+    /// keeps the audio session (and with it the WebAudio
+    /// output route) alive instead of tearing it down.
+    /// Requires UIBackgroundModes=audio in Info.plist.
+    /// Under LiveContainer the guest's background mode may
+    /// be limited by the host; start/stop results are
+    /// logged so a copied diagnostics log shows whether
+    /// keep-alive actually held.
+    private static var keepAlivePlayer: AVAudioPlayer?
+    /// "unknown" | "active" | "failed" | "stopped"
+    private(set) static var keepAliveState = "unknown"
+
+    /// 1s of 8kHz mono 16-bit PCM at tiny amplitude,
+    /// generated in memory (no bundled asset). Amplitude
+    /// is non-zero so iOS treats it as real audio output;
+    /// player volume 0.01 keeps it inaudible.
+    private static func keepAliveWAVData() -> Data {
+        let sampleRate = 8000
+        let samples = sampleRate // 1 second, looped
+        var data = Data()
+        func appendLE32(_ v: UInt32) {
+            var x = v.littleEndian
+            withUnsafeBytes(of: &x) { data.append(contentsOf: $0) }
+        }
+        func appendLE16(_ v: UInt16) {
+            var x = v.littleEndian
+            withUnsafeBytes(of: &x) { data.append(contentsOf: $0) }
+        }
+        let dataBytes = UInt32(samples * 2)
+        data.append(contentsOf: Array("RIFF".utf8))
+        appendLE32(36 + dataBytes)
+        data.append(contentsOf: Array("WAVE".utf8))
+        data.append(contentsOf: Array("fmt ".utf8))
+        appendLE32(16)                 // fmt chunk size
+        appendLE16(1)                  // PCM
+        appendLE16(1)                  // mono
+        appendLE32(UInt32(sampleRate))
+        appendLE32(UInt32(sampleRate * 2)) // byte rate
+        appendLE16(2)                  // block align
+        appendLE16(16)                 // bits per sample
+        data.append(contentsOf: Array("data".utf8))
+        appendLE32(dataBytes)
+        for i in 0..<samples {
+            // ~55Hz sine, amplitude 64/32767: near-silent.
+            let v = Int16(64.0 * sin(2.0 * Double.pi * 55.0 *
+                                     Double(i) / Double(sampleRate)))
+            appendLE16(UInt16(bitPattern: v))
+        }
+        return data
+    }
+
+    /// Start looping the near-silent tone. Returns a log
+    /// line; keepAliveState records active/failed.
+    @discardableResult
+    static func startBackgroundKeepAlive() -> String {
+        if let player = keepAlivePlayer, player.isPlaying {
+            keepAliveState = "active"
+            return "keep-alive already playing"
+        }
+        _ = activatePlaybackAudioSession()
+        do {
+            let player = try AVAudioPlayer(data: keepAliveWAVData())
+            player.numberOfLoops = -1
+            player.volume = 0.01
+            player.prepareToPlay()
+            let ok = player.play()
+            keepAlivePlayer = player
+            keepAliveState = ok ? "active" : "failed"
+            return "keep-alive start play=\(ok) " +
+                "isPlaying=\(player.isPlaying) route=" +
+                audioRouteDescription()
+        } catch {
+            keepAlivePlayer = nil
+            keepAliveState = "failed"
+            return "keep-alive start FAIL " +
+                error.localizedDescription
+        }
+    }
+
+    /// Stop keep-alive on foreground return. The returned
+    /// line includes whether the player was still playing
+    /// at hand-back: started-but-not-playing means the
+    /// system killed it in the background (e.g. host app
+    /// background-mode limits), i.e. keep-alive failed.
+    @discardableResult
+    static func stopBackgroundKeepAlive() -> String {
+        guard let player = keepAlivePlayer else {
+            return "keep-alive stop: none running state=" +
+                keepAliveState
+        }
+        let wasPlaying = player.isPlaying
+        player.stop()
+        keepAlivePlayer = nil
+        keepAliveState = wasPlaying ? "stopped" : "failed"
+        return "keep-alive stop wasPlaying=\(wasPlaying) " +
+            "state=\(keepAliveState)"
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?

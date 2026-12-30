@@ -22,6 +22,24 @@ final class GameViewController: UIViewController,
     private var nativeDiagnostics: [String] = []
     private var audioRecoverySequence = 0
     private var webContentTerminationCount = 0
+    /// Outcome of the most recent background keep-alive:
+    /// "unknown" (never backgrounded / manual recovery),
+    /// "active" (still playing at foreground hand-back),
+    /// "failed" (start failed or system killed it).
+    /// Decides prompt-vs-auto-reload when JS still measures
+    /// output peak=0 after hard reset + fallback (v1.18).
+    private var lastKeepAliveOutcome = "unknown"
+    private var keepAliveStartedThisBackground = false
+    /// One automatic silent-audio reload per background
+    /// cycle, so a still-dead route cannot reload-loop.
+    private var autoReloadedThisBackgroundCycle = false
+    /// Alerts waiting for the presented-alert slot to free
+    /// up. Device v1.17: silent-reload prompt was dropped
+    /// outright ("alert busy") while the memory-recovery
+    /// alert was up; queue and retry instead of skipping.
+    private var pendingAlerts: [(label: String,
+                                 alert: UIAlertController)] = []
+    private var alertQueueDrainScheduled = false
 
     private var virtualKeysEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "virtualKeysEnabled") }
@@ -78,6 +96,10 @@ final class GameViewController: UIViewController,
         NotificationCenter.default.addObserver(
             self, selector: #selector(appWillResignActive),
             name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil)
         // Multi-path foreground listening: under LiveContainer the
         // guest's UIApplication notifications may never fire and the
         // WKWebView may be frozen, so also listen to scene/window
@@ -1180,6 +1202,87 @@ final class GameViewController: UIViewController,
         }
         return limit;
       }
+      // v1.18 canvas cap (low-res only): some plugins raise
+      // the logical resolution to 1440x1008, so even at
+      // DPR=1 the canvas/render-target backing stores are
+      // ~1.45M pixels each and several stack up at scene
+      // changes. Cap the BACKING size to a 960x540 pixel
+      // budget by clamping Graphics._realScale / renderer
+      // resolution. Logical size and Bitmap dimensions are
+      // untouched (downsampling bitmaps broke UV tiling,
+      // device v1.15 -- never again). MV default 816x624
+      // is under the budget and unaffected.
+      function __rmCanvasCapScale(w, h) {
+        if (!w || !h || w <= 0 || h <= 0) return 1;
+        return Math.min(1, 960 / w,
+                        Math.sqrt((960 * 540) / (w * h)));
+      }
+      window.__rmCanvasCapScale = __rmCanvasCapScale;
+      var __rmCanvasCapLogged = '';
+      function __rmLogCanvasCap(w, h, from, to, via) {
+        var key = w + 'x' + h + ' via ' + via;
+        if (key === __rmCanvasCapLogged) return;
+        __rmCanvasCapLogged = key;
+        __rmDiagLog('low-res canvas cap: ' + w + 'x' + h +
+          ' scale ' + from + ' -> ' + to.toFixed(3) +
+          ' (960x540 budget, via ' + via + ')');
+      }
+      function __rmInstallCanvasCap() {
+        if (!__rmLowRes) return;
+        try {
+          var g = window.Graphics;
+          if (g && typeof g._updateRealScale === 'function' &&
+              !g._updateRealScale.__rmWrapped) {
+            var origScale = g._updateRealScale;
+            var wrappedScale = function() {
+              var r = origScale.apply(this, arguments);
+              try {
+                var w = g.width || g._width;
+                var h = g.height || g._height;
+                var cap = __rmCanvasCapScale(w, h);
+                if (cap < 1 && typeof g._realScale === 'number' &&
+                    g._realScale > cap) {
+                  __rmLogCanvasCap(w, h, g._realScale, cap,
+                                   'Graphics._updateRealScale');
+                  g._realScale = cap;
+                }
+              } catch (e) {}
+              return r;
+            };
+            wrappedScale.__rmWrapped = true;
+            g._updateRealScale = wrappedScale;
+            __rmDiagLog('low-res canvas cap: hooked ' +
+              'Graphics._updateRealScale (960x540 budget)');
+          }
+        } catch (e) {}
+        try {
+          var renderer = (window.Graphics && Graphics._app &&
+                          Graphics._app.renderer) ||
+                         (window.Graphics && Graphics._renderer) ||
+                         null;
+          if (renderer && typeof renderer.resize === 'function' &&
+              !renderer.resize.__rmWrapped) {
+            var origResize = renderer.resize;
+            var wrappedResize = function(w, h) {
+              try {
+                var cap2 = __rmCanvasCapScale(w, h);
+                var res = (typeof renderer.resolution ===
+                           'number') ? renderer.resolution : 1;
+                if (cap2 < 1 && res > cap2) {
+                  __rmLogCanvasCap(w, h, res, cap2,
+                                   'renderer.resize');
+                  renderer.resolution = cap2;
+                }
+              } catch (e) {}
+              return origResize.apply(this, arguments);
+            };
+            wrappedResize.__rmWrapped = true;
+            renderer.resize = wrappedResize;
+            __rmDiagLog('low-res canvas cap: hooked ' +
+              'renderer.resize (960x540 budget)');
+          }
+        } catch (e) {}
+      }
       var __rmMemoryGuardApplied = '';
       function __rmInstallMemoryGuard() {
         var notes = [];
@@ -1333,6 +1436,47 @@ final class GameViewController: UIViewController,
         }
         return __rmImageFileCount;
       };
+      // Set every image-cache limit at once + truncate.
+      // Used for the temporary map-change tier below.
+      function __rmSetImageCacheLimit(limit, reason) {
+        var did = [];
+        try {
+          var caches = [];
+          if (window.ImageManager) {
+            if (ImageManager._imageCache) {
+              caches.push(ImageManager._imageCache);
+            }
+            if (ImageManager._cache &&
+                ImageManager._cache !== ImageManager._imageCache) {
+              caches.push(ImageManager._cache);
+            }
+          }
+          if (window.Bitmap && Bitmap._imageCache &&
+              caches.indexOf(Bitmap._imageCache) < 0) {
+            caches.push(Bitmap._imageCache);
+          }
+          caches.forEach(function(cache) {
+            if (!cache) return;
+            cache.limit = limit;
+            if (typeof cache._truncateCache === 'function') {
+              try { cache._truncateCache(); } catch (e) {}
+            }
+            did.push('cache.limit=' + limit);
+          });
+          if (window.ImageCache) {
+            ImageCache.limit = limit;
+            did.push('ImageCache.limit=' + limit);
+          }
+        } catch (e) {
+          __rmDiagLog('memory: set cache limit FAIL ' + e,
+                      'warn');
+        }
+        __rmDiagLog('memory: image cache limit -> ' + limit +
+          ' (' + reason + ') ' +
+          (did.length ? did.join(', ') : 'no caches yet'));
+        return limit;
+      }
+      window.__rmSetImageCacheLimit = __rmSetImageCacheLimit;
       // Scene/map change is the jetsam moment (Now Loading), but
       // cleanup must be gentle and deferred (see below).
       function __rmInstallSceneMemoryHooks() {
@@ -1342,11 +1486,27 @@ final class GameViewController: UIViewController,
               !dm.loadMapData.__rmWrapped) {
             var origLoad = dm.loadMapData;
             var wrappedLoad = function(mapId) {
+              // v1.18 pre-clean BEFORE the new map loads
+              // (last-chapter Now Loading still jetsam'd at
+              // the 1.5M cap): free static audio buffers and
+              // drop the image cache to a temporary 750k
+              // tier so old-scene bitmaps are evicted before
+              // the incoming peak, then restore the normal
+              // cap once loaded. LRU truncate only; current
+              // textures are the most-recently-used and go
+              // last. No bitmap resizing (v1.15 regression).
+              var normalLimit = __rmImageCachePixelLimit();
+              var tempLimit = Math.min(normalLimit, 750000);
+              __rmDiagLog('memory: loadMapData ' + mapId +
+                ' pre-clean tempLimit=' + tempLimit +
+                ' normalLimit=' + normalLimit);
+              window.__rmClearAudioCaches(
+                'loadMapData-pre ' + mapId);
+              if (tempLimit < normalLimit) {
+                __rmSetImageCacheLimit(tempLimit,
+                  'loadMapData-pre ' + mapId);
+              }
               var result = origLoad.apply(this, arguments);
-              // Defer cleanup until the new map is loaded: clearing
-              // before/during load evicted textures the incoming
-              // scene still needed. After load, LRU truncate only
-              // drops the previous scene's leftovers.
               var polls = 0;
               var iv = setInterval(function() {
                 polls++;
@@ -1359,6 +1519,10 @@ final class GameViewController: UIViewController,
                   clearInterval(iv);
                   __rmDiagLog('memory: loadMapData ' + mapId +
                     ' loaded=' + loaded + ', deferred cleanup');
+                  if (tempLimit < normalLimit) {
+                    __rmSetImageCacheLimit(normalLimit,
+                      'loadMapData-restore ' + mapId);
+                  }
                   window.__rmClearImageCaches(
                     'loadMapData-deferred ' + mapId);
                   window.__rmClearAudioCaches(
@@ -1515,6 +1679,7 @@ final class GameViewController: UIViewController,
         } catch (e) {}
       }
       setInterval(function() {
+        __rmInstallCanvasCap();
         __rmInstallMemoryGuard();
         __rmInstallSceneMemoryHooks();
         __rmInstallPreloadGuard();
@@ -2575,6 +2740,9 @@ final class GameViewController: UIViewController,
     }
 
     private func scheduleAudioRecovery(reason: String) {
+        // Foreground return: stop the background keep-alive
+        // tone first, then re-activate + JS force restart.
+        stopBackgroundKeepAliveIfNeeded()
         let sessionOK = AppDelegate.activatePlaybackAudioSession()
         AppDelegate.activatePlaybackAudioSessionWithRetries()
         audioRecoverySequence += 1
@@ -2692,6 +2860,55 @@ final class GameViewController: UIViewController,
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.saveStore?.flush()
         }
+        // Start keep-alive already at resign-active: by
+        // didEnterBackground the process may be suspended
+        // before our code runs. Dedupe inside the helper.
+        startBackgroundKeepAlive(reason: "willResignActive")
+    }
+
+    @objc private func appDidEnterBackground() {
+        startBackgroundKeepAlive(reason: "didEnterBackground")
+    }
+
+    /// Prevention over rescue (v1.18): loop a near-silent
+    /// native tone while backgrounded so iOS does not tear
+    /// down the audio session / WebAudio output route.
+    /// Each background cycle resets the one-auto-reload
+    /// allowance. Start result is logged: under
+    /// LiveContainer the guest background mode may be
+    /// limited, and the log must show whether it held.
+    private func startBackgroundKeepAlive(reason: String) {
+        if keepAliveStartedThisBackground {
+            recordNativeDiagnostic(
+                "audio keep-alive already started this " +
+                "background cycle (trigger \(reason))")
+            return
+        }
+        keepAliveStartedThisBackground = true
+        autoReloadedThisBackgroundCycle = false
+        let result = AppDelegate.startBackgroundKeepAlive()
+        lastKeepAliveOutcome =
+            AppDelegate.keepAliveState == "active"
+            ? "active" : "failed"
+        recordNativeDiagnostic(
+            "audio keep-alive start (\(reason)): \(result) " +
+            "outcome=\(lastKeepAliveOutcome)")
+    }
+
+    /// Foreground hand-back: stop keep-alive before the JS
+    /// force restart, and record whether it survived the
+    /// background (still playing) or was killed (failed).
+    /// Only the first foreground trigger of a cycle stops
+    /// it; later triggers in the burst are no-ops.
+    private func stopBackgroundKeepAliveIfNeeded() {
+        guard keepAliveStartedThisBackground else { return }
+        keepAliveStartedThisBackground = false
+        let result = AppDelegate.stopBackgroundKeepAlive()
+        lastKeepAliveOutcome =
+            AppDelegate.keepAliveState == "failed"
+            ? "failed" : "active"
+        recordNativeDiagnostic(
+            "audio \(result) outcome=\(lastKeepAliveOutcome)")
     }
 
     func userContentController(_ userContentController: WKUserContentController,
@@ -2762,17 +2979,98 @@ final class GameViewController: UIViewController,
                     message: "完整日志已复制到剪贴板，粘贴发给 Muse 即可。")
     }
 
+    /// Present an alert, or queue it if another alert is
+    /// up / the view is not in a window yet. Device v1.17:
+    /// the silent-reload prompt was silently dropped
+    /// ("alert busy") behind the memory-recovery alert.
+    /// Queued alerts retry every second until presented.
+    private func presentAlertQueued(_ alert: UIAlertController,
+                                    label: String) {
+        guard view.window != nil,
+              presentedViewController == nil else {
+            pendingAlerts.append((label: label, alert: alert))
+            recordNativeDiagnostic(
+                "alert queued (\(label)); pending=" +
+                "\(pendingAlerts.count)")
+            scheduleAlertQueueDrain()
+            return
+        }
+        recordNativeDiagnostic("alert presented (\(label))")
+        present(alert, animated: true)
+    }
+
+    private func scheduleAlertQueueDrain() {
+        guard !alertQueueDrainScheduled else { return }
+        alertQueueDrainScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            [weak self] in
+            guard let self = self else { return }
+            self.alertQueueDrainScheduled = false
+            guard !self.pendingAlerts.isEmpty else { return }
+            guard self.view.window != nil,
+                  self.presentedViewController == nil else {
+                self.scheduleAlertQueueDrain()
+                return
+            }
+            let next = self.pendingAlerts.removeFirst()
+            self.recordNativeDiagnostic(
+                "alert presented from queue (\(next.label)); " +
+                "pending=\(self.pendingAlerts.count)")
+            self.present(next.alert, animated: true)
+            if !self.pendingAlerts.isEmpty {
+                self.scheduleAlertQueueDrain()
+            }
+        }
+    }
+
+    /// Shared reload: flush saves, rebuild scripts, load
+    /// the start URL cache-bypassing. Returns to title;
+    /// saves survive in the native save bridge.
+    private func reloadGameForSilentAudio(reason: String) {
+        recordNativeDiagnostic(
+            "silent-audio reload (\(reason))")
+        webView.evaluateJavaScript(
+            "window.__rmSaveFlush && window.__rmSaveFlush();",
+            completionHandler: nil)
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.3) { [weak self] in
+            self?.saveStore?.flush()
+            self?.refreshUserScripts()
+            self?.webView.load(URLRequest(
+                url: GameSchemeHandler.startURL,
+                cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+    }
+
     /// JS measured output peak=0 even after a native session
     /// hard reset and a direct-to-destination fallback player:
     /// the destination route itself is dead and only a page
-    /// reload rebuilds it. Prompt (never auto-reload: unsaved
-    /// progress would be lost without consent); reload returns
-    /// to the title screen, saves survive in the save bridge.
+    /// reload rebuilds it.
+    /// v1.18: if background keep-alive failed this cycle,
+    /// auto-reload ONCE (saves kept, back to title) and
+    /// explain, instead of leaving a silent stalemate
+    /// behind a prompt the user may never see. Otherwise
+    /// prompt with a choice; the prompt queues if another
+    /// alert is up instead of being dropped.
     private func promptReloadForSilentAudio() {
-        guard view.window != nil,
-              presentedViewController == nil else {
+        if lastKeepAliveOutcome == "failed",
+           !autoReloadedThisBackgroundCycle {
+            autoReloadedThisBackgroundCycle = true
             recordNativeDiagnostic(
-                "silent-reload prompt skipped (alert busy)")
+                "audio silent + keep-alive failed: " +
+                "auto-reloading once this background cycle")
+            reloadGameForSilentAudio(
+                reason: "auto, keep-alive failed")
+            let alert = UIAlertController(
+                title: "声音已自动重载",
+                message: "切后台回来检测到声道无输出，后台" +
+                    "保活也未能保持，已自动重载一次恢复" +
+                    "声音。存档保留，游戏回到标题画面，" +
+                    "未存档进度丢失。",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(
+                title: "好", style: .default))
+            presentAlertQueued(alert, label: "silent-auto-reload")
             return
         }
         let volume = Int(AVAudioSession.sharedInstance()
@@ -2784,35 +3082,25 @@ final class GameViewController: UIViewController,
                 "存档保留，但会回到标题画面，未存档进度丢失。",
             preferredStyle: .alert)
         alert.addAction(UIAlertAction(
-            title: "继续游戏", style: .cancel) { [weak self] _ in
+            title: "先这样", style: .cancel) { [weak self] _ in
             self?.recordNativeDiagnostic(
                 "silent-reload prompt: user chose continue")
         })
         alert.addAction(UIAlertAction(
             title: "重载游戏", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.recordNativeDiagnostic(
+            self?.recordNativeDiagnostic(
                 "silent-reload prompt: user chose reload")
-            self.webView.evaluateJavaScript(
-                "window.__rmSaveFlush && window.__rmSaveFlush();",
-                completionHandler: nil)
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.3) { [weak self] in
-                self?.saveStore?.flush()
-                self?.refreshUserScripts()
-                self?.webView.load(URLRequest(
-                    url: GameSchemeHandler.startURL,
-                    cachePolicy: .reloadIgnoringLocalCacheData))
-            }
+            self?.reloadGameForSilentAudio(
+                reason: "user chose reload")
         })
-        present(alert, animated: true)
+        presentAlertQueued(alert, label: "silent-reload-prompt")
     }
 
     private func simpleAlert(title: String, message: String) {
         let alert = UIAlertController(title: title, message: message,
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "好", style: .default))
-        present(alert, animated: true)
+        presentAlertQueued(alert, label: title)
     }
 
     // MARK: - Virtual keys
@@ -2936,19 +3224,30 @@ final class GameViewController: UIViewController,
             cachePolicy: .reloadIgnoringLocalCacheData))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
             [weak self] in
-            guard let self = self, self.view.window != nil,
-                  self.presentedViewController == nil else { return }
+            guard let self = self else { return }
             let imageCount = self.lastCandidate?.subdirCounts["img"]
                 ?? UserDefaults.standard.integer(
                     forKey: "lastImageFileCount")
-            let lowResHint = (!self.lowResEnabled && imageCount >= 10000)
-                ? "这款游戏图片很多，建议在 ☰ 菜单开启低清模式降低内存。"
-                : ""
+            // Concrete next steps, not just "it restarted":
+            // the diagnostics overlay itself costs memory,
+            // low-res caps the canvas, and re-entering from
+            // a save avoids replaying the peak that jetsam'd.
+            var hints: [String] = []
+            if self.diagEnabled {
+                hints.append("在 ☰ 菜单关掉诊断日志覆盖层")
+            }
+            if !self.lowResEnabled && imageCount >= 10000 {
+                hints.append("开启低清模式")
+            } else if self.lowResEnabled {
+                hints.append("保持低清模式开启")
+            }
+            hints.append("存档后重新进入刚才的场景")
             self.simpleAlert(
                 title: "已自动恢复",
-                message: "游戏页面刚被系统回收内存，已自动重新加载。" +
-                    "进度以最近一次存档为准，未存档部分可能丢失。" +
-                    lowResHint)
+                message: "游戏页面刚被系统回收内存，已自动重新加载，" +
+                    "回到标题画面。进度以最近一次存档为准，" +
+                    "未存档部分可能丢失。建议：" +
+                    hints.joined(separator: "；") + "。")
         }
     }
 }

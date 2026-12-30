@@ -274,9 +274,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.17 build 18 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.17;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 18;") == 2)
+    check("version 1.18 build 19 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.18;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 19;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -450,6 +450,41 @@ def main():
           and "loadBitmap" not in swift
           and "performance.memory" in swift
           and "loadMapData-deferred" in swift)
+    info_plist = open(os.path.join(os.path.dirname(swift_path),
+                                   "Info.plist"),
+                      encoding="utf-8").read()
+    check("audio v1.18: background keep-alive + background mode",
+          "UIBackgroundModes" in info_plist
+          and "<string>audio</string>" in info_plist
+          and "startBackgroundKeepAlive" in app_delegate
+          and "stopBackgroundKeepAlive" in app_delegate
+          and "AVAudioPlayer" in app_delegate
+          and "numberOfLoops = -1" in app_delegate
+          and "keepAliveState" in app_delegate
+          and "didEnterBackgroundNotification" in swift
+          and "audio keep-alive start" in swift
+          and "lastKeepAliveOutcome" in swift)
+    check("audio v1.18: alert queue + auto-reload once per cycle",
+          "presentAlertQueued" in swift
+          and "alert queued" in swift
+          and "alert presented from queue" in swift
+          and "autoReloadedThisBackgroundCycle" in swift
+          and "auto-reloading once" in swift
+          and "声音已自动重载" in swift
+          and '"先这样"' in swift
+          and "silent-reload prompt skipped" not in swift)
+    check("memory v1.18: canvas cap + map temp tier + recovery hints",
+          "__rmCanvasCapScale" in swift
+          and "960 * 540" in swift
+          and "Graphics._updateRealScale" in swift
+          and "renderer.resize" in swift
+          and "750000" in swift
+          and "loadMapData-pre" in swift
+          and "loadMapData-restore" in swift
+          and "__rmSetImageCacheLimit" in swift
+          and "关掉诊断日志覆盖层" in swift
+          and "保持低清模式开启" in swift
+          and "存档后重新进入" in swift)
     check("overlay toggles: ack + bootstrap fallback + documentElement",
           "setOverlay" in swift and "missing" in swift
           and "__rmBootstrapInstalled" in swift
@@ -497,7 +532,8 @@ function run(fps, lowRes, withGraphics) {
   global.clearInterval = () => {};
   global.KeyboardEvent = class { constructor(type, opts) { this.type = type; Object.assign(this, opts); } };
   if (withGraphics) {
-    global.Graphics = { width: 816, height: 624,
+    global.Graphics = { width: 816, height: 624, _realScale: 1,
+      _updateRealScale() { this._realScale = 1; },
       _renderer: { resolution: 2, resized: null,
                    resize(w, h) { this.resized = [w, h]; } } };
   } else { delete global.Graphics; }
@@ -596,7 +632,33 @@ function run(fps, lowRes, withGraphics) {
   out.fallbackPromise = global.__rmStartFallbackBgm(
     { name: 'Title', volume: 90 }).then(ok => {
       out.fallbackResult = ok; });
+  global.ImageManager = { _imageCache: { limit: 1500000, trunc: 0,
+      _truncateCache() { this.trunc++; } },
+    clearRequest() {} };
+  global.ImageCache = { limit: 1500000 };
+  global.AudioManager = { _staticBuffers: [{ stop() {} }],
+    _bgmBuffer: null, _bgsBuffer: null };
+  global.DataManager = { loaded: false,
+    loadMapData(id) { this.loaded = true; return id; },
+    isMapLoaded() { return this.loaded; } };
   intervals.forEach(f => { try { f(); } catch (e) {} });
+  out.canvasCapDefault = global.__rmCanvasCapScale(816, 624);
+  out.canvasCapBig = global.__rmCanvasCapScale(1440, 1008);
+  if (withGraphics) {
+    global.Graphics.width = 1440; global.Graphics.height = 1008;
+    global.Graphics._updateRealScale();
+    out.cappedRealScale = global.Graphics._realScale;
+    global.Graphics._renderer.resolution = 1;
+    global.Graphics._renderer.resize(1440, 1008);
+    out.cappedRendererResolution =
+      global.Graphics._renderer.resolution;
+  }
+  global.DataManager.loadMapData(7);
+  out.mapTempLimit = global.ImageManager._imageCache.limit;
+  out.mapAudioBuffersAfterPre =
+    global.AudioManager._staticBuffers.length;
+  intervals[intervals.length - 1]();
+  out.mapRestoredLimit = global.ImageManager._imageCache.limit;
   if (withGraphics) {
     out.rendererResolution = global.Graphics._renderer.resolution;
     out.rendererResized = global.Graphics._renderer.resized;
@@ -676,8 +738,16 @@ Promise.resolve(rOn.fallbackPromise)
                   and on["diagAck"] == "diag on"
                   and "诊断日志已开启" in on["diagPlaceholder"])
             check("pixi renderer dropped to 1x + logical resize",
-                  on["rendererResolution"] == 1
-                  and on["rendererResized"] == [816, 624])
+                  on["rendererResized"] == [1440, 1008])
+            check("canvas cap: 816x624 untouched, 1440x1008 capped",
+                  on["canvasCapDefault"] == 1
+                  and 0.59 < on["canvasCapBig"] < 0.61
+                  and 0.59 < on["cappedRealScale"] < 0.61
+                  and 0.59 < on["cappedRendererResolution"] < 0.61)
+            check("map change: temp 750k tier + audio clear, then restore",
+                  on["mapTempLimit"] == 750000
+                  and on["mapAudioBuffersAfterPre"] == 0
+                  and on["mapRestoredLimit"] == 1500000)
 
 
     # --- Vorbis decodeAudioData polyfill under node, real ogg ---
