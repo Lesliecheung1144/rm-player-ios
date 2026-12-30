@@ -12,6 +12,13 @@ final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
     /// picks a different game.
     var rootURL: URL?
 
+    /// When on (default), porter-added cheat-menu scripts are
+    /// stripped from index.html and cheat/zzz_ file requests get an
+    /// empty JS/JSON body instead of the real file or a 404. The
+    /// game files on disk are never modified; toggling takes effect
+    /// on reload. See RangeAndMime.isCheatMenuFileName.
+    var disableCheatMenu = true
+
     private let ioQueue = DispatchQueue(label: "rmplayer.scheme.io",
                                         qos: .userInitiated,
                                         attributes: .concurrent)
@@ -57,6 +64,22 @@ final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         var parts = components.isEmpty ? ["index.html"] : components
+        // Disabled cheat menu: answer cheat/zzz_ requests with an
+        // empty body (not 404) so PluginManager / config loaders
+        // that still ask for them do not error out.
+        if disableCheatMenu, let last = parts.last,
+           RangeAndMime.isCheatMenuFileName(last) {
+            let ext = (last as NSString).pathExtension.lowercased()
+            let body = Data((ext == "json" ? "{}"
+                             : "/* rmplayer: cheat menu disabled */").utf8)
+            respond(task: task, url: url, status: 200,
+                    headers: ["Content-Type": RangeAndMime.mimeType(
+                                forPathExtension: ext),
+                              "Content-Length": "\(body.count)",
+                              "Cache-Control": "no-store"],
+                    body: body)
+            return
+        }
         guard var fileURL = resolve(parts: parts, under: root)
                 ?? resolveAudioFallback(parts: parts, under: root) else {
             fail(task, code: 404)
@@ -83,6 +106,41 @@ final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
               let size = (attrs[.size] as? NSNumber)?.int64Value else {
             fail(task, code: 404)
             return
+        }
+
+        // Disabled cheat menu: strip cheat <script> tags from the
+        // entry page. Only index.html is rewritten (small, text);
+        // everything else streams untouched. The stripped names are
+        // logged into the diagnostics log via an inline script
+        // (document-start diagnostics are already installed).
+        if disableCheatMenu,
+           fileURL.lastPathComponent.lowercased() == "index.html",
+           size < 2_000_000,
+           let data = try? Data(contentsOf: fileURL),
+           let html = String(data: data, encoding: .utf8) {
+            let (rewritten, stripped) =
+                RangeAndMime.stripCheatScripts(fromHTML: html)
+            if !stripped.isEmpty {
+                let names = stripped.joined(separator: ", ")
+                    .replacingOccurrences(of: "'", with: "")
+                let logScript = "<script>window.__rmDiag&&window.__rmDiag(" +
+                    "'cheat-menu disabled: stripped \(names)');</script>"
+                var out = rewritten
+                if let range = out.range(of: "</body>",
+                                         options: [.caseInsensitive]) {
+                    out.replaceSubrange(range, with: logScript + "</body>")
+                } else {
+                    out += logScript
+                }
+                let body = Data(out.utf8)
+                respond(task: task, url: url, status: 200,
+                        headers: ["Content-Type":
+                                    "text/html; charset=utf-8",
+                                  "Content-Length": "\(body.count)",
+                                  "Cache-Control": "no-store"],
+                        body: body)
+                return
+            }
         }
 
         let mime = RangeAndMime.mimeType(forPathExtension: fileURL.pathExtension)

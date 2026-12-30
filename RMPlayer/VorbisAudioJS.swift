@@ -144,16 +144,17 @@ var F="AGFzbQEAAAABowEZYAJ/fwF/YAF/AX9gAX8AYAN/f38Bf2ADf39/AGACf38AYAR/f39/AX9gB
       /\.(ogg|oga|m4a|mp3|wav|aac|opus|rpgmvo|rpgmvm|ogg_|m4a_)(\?|$)/i.test(u);
   }
   // Save-slot probing (cheat menus / save managers XHR file1..99
-  // .rpgsave at startup) 404s by the hundred and would evict real
-  // errors from the ring buffer. Aggregate: one info line, then a
-  // running count every 50 probes. Real 404s stay error.
+  // .rpgsave/.rmmzsave at startup) 404s by the hundred and would
+  // evict real errors from the ring buffer. Aggregate: one info
+  // line, then a running count every 50 probes. Real 404s stay
+  // error.
   var __rmSaveProbe404 = 0;
   function __rmLogHttp(kind, status, size, url) {
     var tail = url.split('/').slice(-2).join('/');
-    if (status !== 200 && /\.rpgsave(\?|$)/i.test(url)) {
+    if (status !== 200 && /\.(rpgsave|rmmzsave)(\?|$)/i.test(url)) {
       __rmSaveProbe404++;
       if (__rmSaveProbe404 === 1 || __rmSaveProbe404 % 50 === 0) {
-        window.__rmDiag(kind + ' ' + status + ' save-probe .rpgsave x' +
+        window.__rmDiag(kind + ' ' + status + ' save-probe x' +
                         __rmSaveProbe404 + ' (aggregated)', 'info');
       }
       return;

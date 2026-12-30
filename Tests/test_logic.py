@@ -88,6 +88,22 @@ def audio_fallback(parts, root):
         if f is not None and os.path.isfile(f): return f
     return None
 
+# --- mirror of RangeAndMime cheat-menu disabling ---
+def is_cheat_menu_file(name):
+    base = os.path.basename(name).lower()
+    return "cheat" in base or base.startswith("zzz_")
+
+def strip_cheat_scripts(html):
+    stripped = []
+    def repl(m):
+        if is_cheat_menu_file(m.group(1)):
+            stripped.append(m.group(1))
+            return "<!-- rmplayer: cheat script disabled -->"
+        return m.group(0)
+    out = re.sub(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>(?:\s*</script\s*>)?""",
+                 repl, html, flags=re.I)
+    return out, stripped
+
 def resolve(parts, root):
     cur = root
     for part in parts:
@@ -258,11 +274,56 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.7 build 8 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.7;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 8;") == 2)
+    check("version 1.8 build 9 (both configs)",
+          pbx.count("MARKETING_VERSION = 1.8;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 9;") == 2)
     check("SaveBridge registered in project (4 refs)",
           pbx.count("SaveBridge.swift") >= 4)
+    check("CheatMenuJS registered in project",
+          pbx.count("CheatMenuJS.swift") >= 4)
+    # cheat-menu disabling: pure-logic mirror
+    sample = ('<script src="js/rpg_core.js"></script>'
+              '<script src="js/plugins/YEP_CoreEngine.js"></script>'
+              '<script type="text/javascript" src="js/plugins/ZZZ_CheatMenu.js"></script>'
+              "<script src='js/plugins/Drill_CoreOfGlobalSave.js'></script>"
+              '<script src="js/plugins/zzz_extra.js"></script>'
+              '<script src="js/main.js"></script>')
+    out_html, stripped = strip_cheat_scripts(sample)
+    check("index strip removes cheat/zzz_ scripts only",
+          stripped == ["js/plugins/ZZZ_CheatMenu.js",
+                       "js/plugins/zzz_extra.js"]
+          and "ZZZ_CheatMenu" not in out_html
+          and "YEP_CoreEngine.js" in out_html
+          and "Drill_CoreOfGlobalSave.js" in out_html
+          and "rpg_core.js" in out_html and "main.js" in out_html)
+    check("cheat name pattern narrow (normal plugins untouched)",
+          is_cheat_menu_file("ZZZ_CheatMenu.js")
+          and is_cheat_menu_file("zzz_config.json")
+          and is_cheat_menu_file("MyCheatMenu.js")
+          and not is_cheat_menu_file("YEP_X_CoreUpdatesOpt.js")
+          and not is_cheat_menu_file("Drill_CoreOfGlobalSave.js")
+          and not is_cheat_menu_file("plugins.js"))
+    range_swift = open(os.path.join(os.path.dirname(swift_path),
+                                    "RangeAndMime.swift"),
+                       encoding="utf-8").read()
+    check("swift strip logic present",
+          "isCheatMenuFileName" in range_swift
+          and "stripCheatScripts" in range_swift)
+    scheme_swift = open(os.path.join(os.path.dirname(swift_path),
+                                     "GameSchemeHandler.swift"),
+                        encoding="utf-8").read()
+    check("handler: empty JS/JSON for cheat requests + index rewrite + log",
+          "disableCheatMenu" in scheme_swift
+          and "cheat menu disabled" in scheme_swift
+          and "cheat-menu disabled: stripped" in scheme_swift
+          and "stripCheatScripts" in scheme_swift)
+    check("disable-cheat toggle default on + menu entries",
+          '"disableCheatMenuEnabled"' in swift
+          and "?? true" in swift
+          and "禁用游戏作弊菜单" in swift
+          and "confirmToggleDisableCheatMenu" in swift
+          and '"作弊菜单"' in swift
+          and "__rmOpenCheatMenu" in swift)
     app_delegate = open(os.path.join(os.path.dirname(swift_path),
                                      "AppDelegate.swift"),
                         encoding="utf-8").read()
@@ -754,8 +815,8 @@ eval(bootstrap);
             check("XHR 200 non-audio not logged", "Map001.json" not in msgs)
             check("fetch 404 recorded", "fetch 404 0B img/gone.png" in msgs)
             check("rpgsave probe 404s aggregated as info, not error spam",
-                  "save-probe .rpgsave x1 (aggregated)" in msgs
-                  and "save-probe .rpgsave x50 (aggregated)" in msgs
+                  "save-probe x1 (aggregated)" in msgs
+                  and "save-probe x50 (aggregated)" in msgs
                   and "file60.rpgsave" not in msgs
                   and all(lv == "info" for m_, lv in zip(r["msgs"], r["levels"])
                           if "save-probe" in m_))
@@ -950,6 +1011,156 @@ console.log(JSON.stringify(out));
             check("clear empties shim + posts clear op",
                   r["clearLen"] == 0 and r["clearSent"].get("op") == "clear")
 
+
+    # --- Shell cheat menu overlay under node, fake engine ---
+    cheat_swift = open(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "RMPlayer",
+        "CheatMenuJS.swift"), encoding="utf-8").read()
+    cm = re.search(r'static let script = #"""(.*?)"""#', cheat_swift, re.S)
+    check("cheat menu JS embedded + offline",
+          cm is not None and "http://" not in cm.group(1)
+          and "https://" not in cm.group(1))
+    if cm:
+        import subprocess, tempfile
+        harness = r"""
+const fs = require('fs');
+const script = fs.readFileSync(process.argv[2], 'utf8');
+global.window = globalThis;
+global.__rmDiagLog = [];
+global.__rmDiag = (msg, level) =>
+  global.__rmDiagLog.push({msg, level: level || 'info'});
+class El {
+  constructor(tag) { this.tag = tag; this.children = []; this.style = {};
+    this.textContent = ''; this.parentNode = null; this.value = ''; }
+  get firstChild() { return this.children[0] || null; }
+  set innerHTML(v) { if (v === '') this.children = []; this._html = v; }
+  get innerHTML() { return this._html || ''; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c);
+    c.parentNode = null; return c; }
+  addEventListener() {}
+  setAttribute() {}
+}
+const body = new El('body');
+global.document = { body, documentElement: body,
+  createElement: t => new El(t) };
+function findAll(node, pred, out) {
+  out = out || [];
+  if (!node) return out;
+  if (pred(node)) out.push(node);
+  (node.children || []).forEach(c => findAll(c, pred, out));
+  return out;
+}
+const buttons = () => findAll(body, n => n.tag === 'button');
+const click = label => {
+  const b = buttons().find(x => x.textContent === label);
+  if (!b) throw new Error('button not found: ' + label +
+    ' have ' + buttons().map(x => x.textContent).join(','));
+  b.onclick({ stopPropagation() {} });
+};
+// fake MV engine
+let gold = 500, encounter = true, savePushed = 0, frames = 0;
+const actors = [1, 2].map(i => ({ level: 5, hp: 1,
+  name: () => 'A' + i, maxLevel: () => 99,
+  recoverAll() { this.hp = 999; },
+  changeLevel(lv) { this.level = lv; } }));
+const gained = [];
+global.$gameParty = { members: () => actors, gold: () => gold,
+  gainGold(n) { gold += n; },
+  gainItem(item, n) { gained.push(item.name); } };
+global.$dataItems = [null, {name: 'Potion'}, {name: ''}, {name: 'Ether'}];
+global.$dataWeapons = [null, {name: 'Sword'}];
+global.$dataArmors = [null, {name: 'Shield'}];
+global.$dataSystem = { switches: ['', 'CG解锁', '普通开关'],
+                       variables: ['', '好感度', '金币计数'] };
+const sw = { 1: false, 2: true }, vars = { 1: 10, 2: 0 };
+global.$gameSwitches = { value: id => !!sw[id],
+  setValue: (id, v) => { sw[id] = !!v; } };
+global.$gameVariables = { value: id => vars[id] || 0,
+  setValue: (id, v) => { vars[id] = v; } };
+global.$gameSystem = { isEncounterEnabled: () => encounter,
+  disableEncounter() { encounter = false; },
+  enableEncounter() { encounter = true; }, enableSave() {} };
+global.Scene_Save = function() {};
+global.SceneManager = { updateMain() { frames++; },
+  push(s) { if (s === global.Scene_Save) savePushed++; } };
+eval(script);
+const out = {};
+out.notAutoOpened = body.children.length === 0;
+global.__rmOpenCheatMenu();
+out.opened = body.children.length === 1;
+click('金钱 +10000'); out.goldAfterAdd = gold;
+click('金钱设为 999999'); out.goldAfterSet = gold;
+click('全队回复'); out.recovered = actors.every(a => a.hp === 999);
+click('全队升 1 级'); out.levelsAfterUp = actors.map(a => a.level);
+click('全队满级'); out.levelsAfterMax = actors.map(a => a.level);
+click('2x');
+frames = 0; global.SceneManager.updateMain();
+out.framesAt2x = frames;
+click('1x');
+frames = 0; global.SceneManager.updateMain();
+out.framesAt1x = frames;
+click('无遇敌: 关'); out.encounterOff = encounter === false;
+// switches tab + search + toggle
+click('开关');
+let inputs = findAll(body, n => n.tag === 'input');
+inputs[0].value = 'cg'; inputs[0].oninput();
+out.switchSearchButtons = buttons().map(b => b.textContent);
+click('关'); out.switchToggled = sw[1] === true;
+// variables tab + edit
+click('变量');
+click('改');
+inputs = findAll(body, n => n.tag === 'input');
+const num = inputs[inputs.length - 1];
+num.value = '77';
+click('确定'); out.varSet = vars[1];
+// items (chunked async) then save scene + close
+click('常用');
+click('全部物品/武器/防具各 +1');
+setTimeout(() => {
+  out.gained = gained;
+  click('随时存档');
+  out.savePushed = savePushed;
+  out.closedAfterSave = body.children.length === 0;
+  global.__rmOpenCheatMenu();
+  click('关闭');
+  out.closedClean = body.children.length === 0;
+  out.diag = global.__rmDiagLog.map(e => e.msg);
+  console.log(JSON.stringify(out));
+}, 50);
+"""
+        with tempfile.TemporaryDirectory() as td:
+            scr = os.path.join(td, "cheat.js"); har = os.path.join(td, "h.js")
+            open(scr, "w", encoding="utf-8").write(cm.group(1))
+            open(har, "w", encoding="utf-8").write(harness)
+            proc = subprocess.run(["node", har, scr],
+                                  capture_output=True, text=True, timeout=60)
+        check("cheat menu harness runs", proc.returncode == 0)
+        if proc.returncode != 0:
+            print(proc.stderr[-2000:])
+        else:
+            r = json.loads(proc.stdout.strip().splitlines()[-1])
+            check("cheat menu not auto-opened, opens on demand",
+                  r["notAutoOpened"] and r["opened"])
+            check("cheat gold add + set",
+                  r["goldAfterAdd"] == 10500 and r["goldAfterSet"] == 999999)
+            check("cheat recover + level up + max",
+                  r["recovered"] and r["levelsAfterUp"] == [6, 6]
+                  and r["levelsAfterMax"] == [99, 99])
+            check("cheat speed hook 2x doubles frames, 1x passthrough",
+                  r["framesAt2x"] == 2 and r["framesAt1x"] == 1)
+            check("cheat no-encounter toggle", r["encounterOff"])
+            check("switch search filters + toggle sets switch",
+                  "关" in r["switchSearchButtons"] and r["switchToggled"])
+            check("variable editor sets value", r["varSet"] == 77)
+            check("all items/weapons/armors +1, empty names skipped",
+                  r["gained"] == ["Potion", "Ether", "Sword", "Shield"])
+            check("save anywhere pushes Scene_Save + overlay closes",
+                  r["savePushed"] == 1 and r["closedAfterSave"]
+                  and r["closedClean"])
+            check("cheat actions logged to diagnostics",
+                  any("cheat: 金钱" in m_ for m_ in r["diag"])
+                  and any("开关 1" in m_ for m_ in r["diag"]))
 
     print(f"\n{len(fails)} failures" if fails else "\nALL PASS")
     return 1 if fails else 0

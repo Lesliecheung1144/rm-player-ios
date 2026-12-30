@@ -38,6 +38,19 @@ final class GameViewController: UIViewController,
         set { UserDefaults.standard.set(newValue, forKey: "diagEnabled") }
     }
 
+    /// Strip porter-added cheat menus (cheat/zzz_ scripts) at serve
+    /// time. Default ON; can be turned off to compare behaviour.
+    private var disableCheatMenuEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: "disableCheatMenuEnabled")
+                as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue,
+                                      forKey: "disableCheatMenuEnabled")
+        }
+    }
+
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -150,6 +163,12 @@ final class GameViewController: UIViewController,
             WKUserScript(source: Self.bootstrapJS(fps: fpsEnabled,
                                                   lowRes: lowResEnabled,
                                                   diag: diagEnabled),
+                         injectionTime: .atDocumentStart,
+                         forMainFrameOnly: true))
+        // Shell cheat menu overlay: defines __rmOpenCheatMenu only;
+        // nothing is shown until the user picks it in the shell menu.
+        controller.addUserScript(
+            WKUserScript(source: CheatMenuJS.script,
                          injectionTime: .atDocumentStart,
                          forMainFrameOnly: true))
     }
@@ -687,6 +706,7 @@ final class GameViewController: UIViewController,
         saveStore = SaveStore(
             identitySeed: GameStore.shared.identitySeed ?? root.path)
         schemeHandler.rootURL = root
+        schemeHandler.disableCheatMenu = disableCheatMenuEnabled
         importView.isHidden = true
         webView.isHidden = false
         menuButton.isHidden = false
@@ -968,6 +988,18 @@ final class GameViewController: UIViewController,
         alert.addAction(UIAlertAction(title: "复制诊断日志", style: .default) { [weak self] _ in
             self?.copyDiagnosticsLog()
         })
+        alert.addAction(UIAlertAction(title: "作弊菜单", style: .default) { [weak self] _ in
+            self?.webView.evaluateJavaScript(
+                "window.__rmOpenCheatMenu && window.__rmOpenCheatMenu();",
+                completionHandler: nil)
+        })
+        alert.addAction(UIAlertAction(
+            title: disableCheatMenuEnabled
+                ? "禁用游戏作弊菜单：开（点按关闭）"
+                : "禁用游戏作弊菜单：关（点按开启）",
+            style: .default) { [weak self] _ in
+            self?.confirmToggleDisableCheatMenu()
+        })
         alert.addAction(UIAlertAction(title: "恢复声音", style: .default) { [weak self] _ in
             // Manual fallback when automatic foreground recovery
             // misses: full native session + JS resume/replay flow.
@@ -1022,6 +1054,35 @@ final class GameViewController: UIViewController,
             self.lowResEnabled = turningOn
             self.refreshUserScripts()
             self.webView.reload()
+        })
+        present(alert, animated: true)
+    }
+
+    /// Porter cheat-menu stripping happens while serving
+    /// index.html, so toggling only takes effect after a reload.
+    /// Default on; turning it off restores the game's own cheat
+    /// menu for comparison. Game files are never modified.
+    private func confirmToggleDisableCheatMenu() {
+        let turningOn = !disableCheatMenuEnabled
+        let alert = UIAlertController(
+            title: turningOn ? "开启「禁用游戏作弊菜单」？"
+                             : "关闭「禁用游戏作弊菜单」？",
+            message: turningOn
+                ? "重新加载后，游戏自带（搬运人添加）的作弊脚本会被剥掉不再运行，改用小壳菜单里的「作弊菜单」。未存档的进度会丢失。"
+                : "重新加载后恢复游戏自带的作弊菜单（可能带回串场/回想崩溃问题），仅供对比。未存档的进度会丢失。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "重新加载", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.disableCheatMenuEnabled = turningOn
+            self.schemeHandler.disableCheatMenu = turningOn
+            self.webView.evaluateJavaScript(
+                "window.__rmSaveFlush && window.__rmSaveFlush();",
+                completionHandler: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.saveStore?.flush()
+                self?.webView.reload()
+            }
         })
         present(alert, animated: true)
     }

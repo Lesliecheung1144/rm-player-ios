@@ -101,6 +101,49 @@ enum RangeAndMime {
         return candidate == r || candidate.hasPrefix(r + "/")
     }
 
+    // MARK: - Porter cheat-menu disabling
+
+    /// True for file names that look like a porter-added cheat menu
+    /// rather than part of the original game: the basename contains
+    /// "cheat" or starts with "zzz_" (case-insensitive). Deliberately
+    /// narrow so normal plugins (YEP_/Drill_/etc.) never match.
+    /// Observed in the wild 2026-12-30: index.html directly loading
+    /// js/plugins/ZZZ_CheatMenu.js plus a plugins/zzz_config.json
+    /// request and MZ-style save probing from an MV game; the
+    /// recollection feature it added crashed on global-save access.
+    static func isCheatMenuFileName(_ name: String) -> Bool {
+        let base = (name as NSString).lastPathComponent.lowercased()
+        return base.contains("cheat") || base.hasPrefix("zzz_")
+    }
+
+    /// Removes <script src="..."> tags whose src basename matches
+    /// isCheatMenuFileName. Returns the rewritten HTML and the list
+    /// of stripped src values (for the diagnostics log). All other
+    /// markup is returned byte-identical.
+    static func stripCheatScripts(fromHTML html: String)
+        -> (html: String, stripped: [String]) {
+        let pattern = "<script\\b[^>]*\\bsrc\\s*=\\s*[\"']([^\"']+)[\"'][^>]*>" +
+                      "(?:\\s*</script\\s*>)?"
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern, options: [.caseInsensitive]) else {
+            return (html, [])
+        }
+        let ns = html as NSString
+        let matches = regex.matches(
+            in: html, range: NSRange(location: 0, length: ns.length))
+        var stripped: [String] = []
+        var result = html
+        // Replace back-to-front so earlier ranges stay valid.
+        for match in matches.reversed() {
+            let src = ns.substring(with: match.range(at: 1))
+            guard isCheatMenuFileName(src) else { continue }
+            stripped.insert(src, at: 0)
+            result = (result as NSString).replacingCharacters(
+                in: match.range, with: "<!-- rmplayer: cheat script disabled -->")
+        }
+        return (result, stripped)
+    }
+
     // MARK: - HTTP Range
 
     struct ByteRange: Equatable {
