@@ -163,6 +163,35 @@ final class GameViewController: UIViewController,
         ["适配", "铺满", "拉伸", "原始"][displayScaleMode]
     }
 
+    /// Background audio strategy (v2.2, after studying the
+    /// Empo launcher's MV/MZ core): 0 = 标准暂停 (default):
+    /// proactively suspend the WebAudio contexts and pause
+    /// media when leaving the foreground, no native
+    /// keep-alive tone; resume on return. 1 = 保活 (legacy
+    /// v1.18-v2.1): loop a near-silent native tone while
+    /// backgrounded. Device evidence through v2.1: with
+    /// keep-alive the context returns "running" but output
+    /// peak stays 0; Empo never holds the session open and
+    /// instead suspends cleanly before iOS tears the route
+    /// down, so the clean suspend is now the default and
+    /// keep-alive stays as a fallback setting.
+    var audioBackgroundStrategy: Int {
+        get {
+            let stored = UserDefaults.standard.object(
+                forKey: "audioBackgroundStrategy") as? Int ?? 0
+            return min(max(stored, 0), 1)
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 0), 1),
+                                      forKey: "audioBackgroundStrategy")
+        }
+    }
+
+    var audioBackgroundStrategyName: String {
+        audioBackgroundStrategy == 1
+            ? "保活（旧）" : "标准暂停"
+    }
+
     var appVersionText: String {
         let version = Bundle.main.infoDictionary?[
             "CFBundleShortVersionString"] as? String ?? "?"
@@ -2037,6 +2066,39 @@ final class GameViewController: UIViewController,
         return 'ack' + (seq ? ' #' + seq : '') + ' ' + reason;
       }
       window.__rmResumeAudio = resumeAudio;
+      // v2.2 standard-pause strategy (Empo-style): suspend
+      // every tracked context and pause media BEFORE iOS
+      // tears the output route down in the background, so
+      // the return is a clean resume() instead of a
+      // "running but peak=0" dead route. Marks needsReplay
+      // so the foreground recovery restarts BGM/BGS.
+      window.__rmSuspendAudioForBackground = function(reason) {
+        var contexts = __rmCollectContexts();
+        var states = contexts.map(function(c) {
+          return c.state;
+        }).join(',');
+        __rmAudioNeedsReplay = true;
+        __rmWasHidden = true;
+        contexts.forEach(function(ctx) {
+          if (ctx.state === 'running') {
+            try {
+              var p = ctx.suspend();
+              if (p && p.catch) p.catch(function() {});
+            } catch (e) {}
+          }
+        });
+        var media = 0;
+        try {
+          document.querySelectorAll('video, audio')
+            .forEach(function(m) {
+              if (!m.paused) { m.pause(); media++; }
+            });
+        } catch (e) {}
+        __rmDiagLog('audio: suspended for background (' +
+          reason + ') states=' + states +
+          ' mediaPaused=' + media);
+        return 'suspended states=' + states;
+      };
       // Independent of the recovery state machine: if a context
       // flips to running on its own (system hand-back at 43.4s in
       // the v1.10 log, with no JS resume lines) and a replay is
@@ -4485,6 +4547,10 @@ final class GameViewController: UIViewController,
     }
 
     func scheduleAudioRecovery(reason: String) {
+        // A foreground signal ends the background cycle for
+        // the standard-pause strategy; the next resign must
+        // suspend again.
+        backgroundAudioHandled = false
         // Foreground return: do NOT stop the background
         // keep-alive tone in the same second as the JS
         // resume (device log 2026-12-31: keep-alive stop
@@ -4612,14 +4678,48 @@ final class GameViewController: UIViewController,
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.saveStore?.flush()
         }
-        // Start keep-alive already at resign-active: by
+        // Act already at resign-active: by
         // didEnterBackground the process may be suspended
-        // before our code runs. Dedupe inside the helper.
-        startBackgroundKeepAlive(reason: "willResignActive")
+        // before our code runs. Dedupe inside the helpers.
+        handleBackgroundAudio(reason: "willResignActive")
     }
 
     @objc private func appDidEnterBackground() {
-        startBackgroundKeepAlive(reason: "didEnterBackground")
+        handleBackgroundAudio(reason: "didEnterBackground")
+    }
+
+    /// v2.2: standard strategy suspends WebAudio cleanly
+    /// (Empo-style) and never starts the keep-alive tone;
+    /// legacy strategy keeps the v1.18 keep-alive loop.
+    private var backgroundAudioHandled = false
+
+    private func handleBackgroundAudio(reason: String) {
+        if audioBackgroundStrategy == 1 {
+            startBackgroundKeepAlive(reason: reason)
+            return
+        }
+        if backgroundAudioHandled {
+            recordNativeDiagnostic(
+                "audio standard-pause already handled " +
+                "this background cycle (trigger \(reason))")
+            return
+        }
+        backgroundAudioHandled = true
+        autoReloadedThisBackgroundCycle = false
+        lastKeepAliveOutcome = "standard-pause"
+        recordNativeDiagnostic(
+            "audio standard-pause (\(reason)): suspending " +
+            "WebAudio, no keep-alive")
+        webView?.evaluateJavaScript(
+            "window.__rmSuspendAudioForBackground ? " +
+            "window.__rmSuspendAudioForBackground" +
+            "('\(reason)') : 'missing suspend fn';"
+        ) { [weak self] result, error in
+            self?.recordNativeDiagnostic(
+                "audio standard-pause JS result=" +
+                "\(String(describing: result)) " +
+                "error=\(String(describing: error))")
+        }
     }
 
     /// Prevention over rescue (v1.18): loop a near-silent
@@ -4774,7 +4874,8 @@ final class GameViewController: UIViewController,
             "帧率内存=\(fpsEnabled ? "开" : "关") " +
             "诊断=\(diagEnabled ? "开" : "关") " +
             "虚拟按键=\(virtualKeysEnabled ? "开" : "关") " +
-            "防息屏=\(keepAwakeEnabled ? "开" : "关")\n" +
+            "防息屏=\(keepAwakeEnabled ? "开" : "关") " +
+            "声音策略=\(audioBackgroundStrategyName)\n" +
             "内存快照：\(memorySummaryText())" +
             (jsMemory.isEmpty ? "" : " JS: \(jsMemory)") +
             "（壳=壳进程 footprint，缓存为 JS 估算，" +
@@ -5235,20 +5336,109 @@ struct VirtualButtonItem: Codable, Equatable {
     }
 }
 
+/// One alignment guide line shown while dragging a button
+/// in the editor (v2.2). `vertical` lines run top-bottom at
+/// x = position; horizontal lines at y = position. All in
+/// the editor canvas coordinate space (points).
+struct SnapGuide: Equatable {
+    var vertical: Bool
+    var position: Double
+}
+
+/// Pure snap calculation (mirrored in Tests/test_logic.py):
+/// given the dragged button centre/size, the other buttons'
+/// frames and the canvas size, snap the centre so the
+/// dragged button's left/centre/right (or top/centre/
+/// bottom) aligns with another button's edge/centre or the
+/// canvas centre, when within `threshold` points. Returns
+/// the adjusted centre and the guide lines to draw.
+enum ButtonSnap {
+    static func snap(
+        centerX: Double, centerY: Double, size: Double,
+        others: [(x: Double, y: Double, size: Double)],
+        canvasW: Double, canvasH: Double,
+        threshold: Double = 7
+    ) -> (x: Double, y: Double, guides: [SnapGuide]) {
+        func bestAxis(
+            _ centre: Double, _ lines: [Double]
+        ) -> (delta: Double, line: Double)? {
+            // Dragged anchors: leading edge, centre, trailing.
+            let anchors = [centre - size / 2, centre,
+                           centre + size / 2]
+            var best: (delta: Double, line: Double)?
+            for line in lines {
+                for anchor in anchors {
+                    let delta = line - anchor
+                    if abs(delta) <= threshold,
+                       best == nil
+                        || abs(delta) < abs(best!.delta) {
+                        best = (delta, line)
+                    }
+                }
+            }
+            return best
+        }
+        var xLines = [canvasW / 2]
+        var yLines = [canvasH / 2]
+        for o in others {
+            xLines += [o.x - o.size / 2, o.x, o.x + o.size / 2]
+            yLines += [o.y - o.size / 2, o.y, o.y + o.size / 2]
+        }
+        var guides: [SnapGuide] = []
+        var x = centerX
+        var y = centerY
+        if let hit = bestAxis(centerX, xLines) {
+            x += hit.delta
+            guides.append(SnapGuide(vertical: true,
+                                    position: hit.line))
+        }
+        if let hit = bestAxis(centerY, yLines) {
+            y += hit.delta
+            guides.append(SnapGuide(vertical: false,
+                                    position: hit.line))
+        }
+        return (x, y, guides)
+    }
+}
+
 enum VirtualKeyLayout {
     private static let defaultsKey = "vkLayoutV2"
+
+    /// Per-game layout storage (v2.2, Empo-style): each game
+    /// keeps its own layout under its identity seed; games
+    /// without one start from the global layout. Editing
+    /// while a game is selected writes that game's layout.
+    static var storageKey: String {
+        if let seed = GameStore.shared.identitySeed,
+           !seed.isEmpty {
+            return defaultsKey + "." + seed
+        }
+        return defaultsKey
+    }
     /// Reference landscape size the default/migrated
     /// positions are computed against.
     static let refW: Double = 852
     static let refH: Double = 393
 
-    static func load() -> [VirtualButtonItem] {
-        if let data = UserDefaults.standard.data(
-                forKey: defaultsKey),
-           let items = try? JSONDecoder().decode(
+    private static func stored(
+        _ key: String) -> [VirtualButtonItem]? {
+        guard let data = UserDefaults.standard.data(
+                forKey: key),
+              let items = try? JSONDecoder().decode(
                 [VirtualButtonItem].self, from: data),
-           !items.isEmpty {
-            return items.map { $0.clamped() }
+              !items.isEmpty else { return nil }
+        return items.map { $0.clamped() }
+    }
+
+    static func load() -> [VirtualButtonItem] {
+        if let items = stored(storageKey) {
+            return items
+        }
+        // A game with no layout of its own starts from the
+        // global layout (not saved per-game until edited).
+        if storageKey != defaultsKey,
+           let global = stored(defaultsKey) {
+            return global
         }
         // First v2.1 launch: migrate v1.26 settings so
         // size/opacity/handedness/visibility survive.
@@ -5262,7 +5452,7 @@ enum VirtualKeyLayout {
         if let data = try? JSONEncoder().encode(
                 items.map { $0.clamped() }) {
             UserDefaults.standard.set(data,
-                                      forKey: defaultsKey)
+                                      forKey: storageKey)
         }
     }
 
@@ -5449,6 +5639,18 @@ enum KeyboardCatalog {
     }()
 }
 
+/// Button with a minimum 52pt touch area regardless of
+/// visual size (editor crowding relief, v2.2).
+final class ExpandedHitButton: UIButton {
+    override func point(inside point: CGPoint,
+                        with event: UIEvent?) -> Bool {
+        let dx = max(0, (52 - bounds.width) / 2)
+        let dy = max(0, (52 - bounds.height) / 2)
+        return bounds.insetBy(dx: -dx, dy: -dy)
+            .contains(point)
+    }
+}
+
 final class VirtualKeysView: UIView {
     /// (type, key, code, keyCode, MV/MZ Input state name)
     var keyHandler: ((String, String, String, Int,
@@ -5463,6 +5665,10 @@ final class VirtualKeysView: UIView {
     }
     var onSelectItem: ((String) -> Void)?
     var onMoveItem: ((String, Double, Double) -> Void)?
+    /// Editor alignment guides to draw (canvas coords);
+    /// empty when not dragging or nothing snapped.
+    var onGuidesChanged: (([SnapGuide]) -> Void)?
+    private var lastGuideKey = ""
     private(set) var items: [VirtualButtonItem] = []
     private var buttons: [String: UIButton] = [:]
 
@@ -5540,7 +5746,12 @@ final class VirtualKeysView: UIView {
 
     private func makeButton(
         _ item: VirtualButtonItem) -> UIButton {
-        let button = UIButton(type: .custom)
+        // Editor buttons get an expanded touch area
+        // (min 52pt) so small buttons stay grabbable when
+        // the layout is crowded; visual size is unchanged.
+        let button = editing
+            ? ExpandedHitButton(type: .custom)
+            : UIButton(type: .custom)
         button.setTitle(item.label, for: .normal)
         button.titleLabel?.font = .boldSystemFont(
             ofSize: max(12, CGFloat(item.size) * 0.26))
@@ -5596,7 +5807,7 @@ final class VirtualKeysView: UIView {
               bounds.width > 0, bounds.height > 0
         else { return }
         let translation = gesture.translation(in: self)
-        button.center = CGPoint(
+        var centre = CGPoint(
             x: button.center.x + translation.x,
             y: button.center.y + translation.y)
         gesture.setTranslation(.zero, in: self)
@@ -5604,6 +5815,42 @@ final class VirtualKeysView: UIView {
             selectedID = id
             onSelectItem?(id)
             bringSubviewToFront(button)
+        }
+        // XY snap alignment (v2.2): align edges/centres
+        // with other buttons or the canvas centre, draw
+        // dashed guides, light haptic on a new snap.
+        if gesture.state == .changed {
+            let others = items.filter { $0.id != id }.map {
+                (x: $0.x * Double(bounds.width),
+                 y: $0.y * Double(bounds.height),
+                 size: $0.size)
+            }
+            let size = items.first(where: { $0.id == id })?
+                .size ?? Double(button.bounds.width)
+            let snapped = ButtonSnap.snap(
+                centerX: Double(centre.x),
+                centerY: Double(centre.y), size: size,
+                others: others,
+                canvasW: Double(bounds.width),
+                canvasH: Double(bounds.height))
+            centre = CGPoint(x: snapped.x, y: snapped.y)
+            let key = snapped.guides.map {
+                "\($0.vertical ? "v" : "h")\(Int($0.position))"
+            }.joined(separator: ",")
+            if key != lastGuideKey {
+                lastGuideKey = key
+                onGuidesChanged?(snapped.guides)
+                if !snapped.guides.isEmpty {
+                    UISelectionFeedbackGenerator()
+                        .selectionChanged()
+                }
+            }
+        }
+        button.center = centre
+        if gesture.state == .ended ||
+            gesture.state == .cancelled {
+            lastGuideKey = ""
+            onGuidesChanged?([])
         }
         if gesture.state == .changed ||
             gesture.state == .ended ||

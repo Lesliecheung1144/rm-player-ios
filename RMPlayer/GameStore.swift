@@ -163,6 +163,172 @@ final class GameStore {
         return url.appendingPathComponent(rel, isDirectory: true)
     }
 
+    /// Remove one recent entry (record only; game files and
+    /// saves are untouched).
+    func removeRecentGame(at index: Int) {
+        var entries = recentEntries()
+        guard entries.indices.contains(index) else { return }
+        entries.remove(at: index)
+        UserDefaults.standard.set(entries, forKey: recentGamesKey)
+    }
+
+    /// Library search/sort assembly (v2.2): returns recent
+    /// games paired with their original index so selection
+    /// still activates the right bookmark after filtering.
+    /// sortMode 0 = last played, 1 = name.
+    static func libraryItems(
+        _ recents: [RecentGame], query: String,
+        sortMode: Int
+    ) -> [(index: Int, game: RecentGame)] {
+        let q = query.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        var items = recents.enumerated().compactMap {
+            (i, g) -> (index: Int, game: RecentGame)? in
+            if q.isEmpty
+                || g.displayName.lowercased().contains(q)
+                || g.engine.lowercased().contains(q) {
+                return (i, g)
+            }
+            return nil
+        }
+        if sortMode == 1 {
+            items.sort {
+                $0.game.displayName.localizedCompare(
+                    $1.game.displayName) == .orderedAscending
+            }
+        } else {
+            items.sort {
+                $0.game.lastPlayed > $1.game.lastPlayed
+            }
+        }
+        return items
+    }
+
+    // MARK: - Cover art (v2.2 library)
+    //
+    // Title picture candidates in priority order. MV keeps
+    // title art in img/titles1 (+titles2 overlay), MZ in
+    // img/titles; System.json names the exact files. Pure
+    // path assembly so tests can mirror it.
+
+    static func coverCandidatePaths(
+        title1: String?, title2: String?,
+        titles1Listing: [String], titlesListing: [String]
+    ) -> [String] {
+        var paths: [String] = []
+        func add(_ p: String) {
+            if !paths.contains(p) { paths.append(p) }
+        }
+        let imageExts = ["png", "jpg", "jpeg", "webp"]
+        func named(_ dir: String, _ name: String?) {
+            guard let name = name, !name.isEmpty else {
+                return
+            }
+            if name.contains(".") {
+                add("\(dir)/\(name)")
+            } else {
+                for ext in imageExts {
+                    add("\(dir)/\(name).\(ext)")
+                }
+            }
+        }
+        named("img/titles1", title1)
+        named("img/titles", title1)
+        named("img/titles1", title2)
+        named("img/titles", title2)
+        for file in titles1Listing.sorted()
+        where imageExts.contains(
+            (file as NSString).pathExtension.lowercased()) {
+            add("img/titles1/\(file)")
+        }
+        for file in titlesListing.sorted()
+        where imageExts.contains(
+            (file as NSString).pathExtension.lowercased()) {
+            add("img/titles/\(file)")
+        }
+        return paths
+    }
+
+    /// Resolve a recent entry's root without switching the
+    /// current game. Caller must balance access via the
+    /// returned flag (only stop if we started it and it is
+    /// not the currently-held folder).
+    private func recentRoot(at index: Int)
+        -> (root: URL, startedAccess: Bool)? {
+        let entries = recentEntries()
+        guard entries.indices.contains(index),
+              let data = entries[index]["bookmark"] as? Data
+        else { return nil }
+        var stale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data, options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale) else { return nil }
+        var started = false
+        if pickedFolderURL != url {
+            started = url.startAccessingSecurityScopedResource()
+        }
+        let rel = entries[index]["rel"] as? String ?? ""
+        let root = rel.isEmpty
+            ? url
+            : url.appendingPathComponent(rel, isDirectory: true)
+        return (root, started)
+    }
+
+    /// Cover image file data for a recent game, or nil.
+    /// Reads System.json (small) + title folder listings;
+    /// any failure is silent (placeholder in UI). Call off
+    /// the main thread; files can be a few MB.
+    func coverData(forRecentAt index: Int) -> Data? {
+        guard let (root, started) = recentRoot(at: index)
+        else { return nil }
+        defer {
+            if started {
+                // Stop on the picked folder, not the root.
+                var url = root
+                let rel = recentEntries()[index]["rel"]
+                    as? String ?? ""
+                if !rel.isEmpty {
+                    for _ in rel.split(separator: "/") {
+                        url.deleteLastPathComponent()
+                    }
+                }
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        let fm = FileManager.default
+        var title1: String?
+        var title2: String?
+        if let data = try? Data(contentsOf: root
+                .appendingPathComponent("data/System.json")),
+           let obj = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any] {
+            title1 = obj["title1Name"] as? String
+            title2 = obj["title2Name"] as? String
+        }
+        func listing(_ dir: String) -> [String] {
+            (try? fm.contentsOfDirectory(
+                atPath: root.appendingPathComponent(dir).path))
+                ?? []
+        }
+        let candidates = Self.coverCandidatePaths(
+            title1: title1, title2: title2,
+            titles1Listing: listing("img/titles1"),
+            titlesListing: listing("img/titles"))
+        for path in candidates {
+            let file = root.appendingPathComponent(path)
+            if let attrs = try? fm.attributesOfItem(
+                    atPath: file.path),
+               let size = attrs[.size] as? NSNumber,
+               size.int64Value > 0,
+               size.int64Value < 32 * 1024 * 1024,
+               let data = try? Data(contentsOf: file) {
+                return data
+            }
+        }
+        return nil
+    }
+
     func clearSavedGame() {
         stopAccessing()
         let defaults = UserDefaults.standard

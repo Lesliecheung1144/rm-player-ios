@@ -307,9 +307,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 2.1 build 28 (both configs)",
-          pbx.count("MARKETING_VERSION = 2.1;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 28;") == 2)
+    check("version 2.2 build 29 (both configs)",
+          pbx.count("MARKETING_VERSION = 2.2;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 29;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -2351,6 +2351,132 @@ setTimeout(() => {
             check("cheat actions logged to diagnostics",
                   any("cheat: 金钱" in m_ for m_ in r["diag"])
                   and any("开关 1" in m_ for m_ in r["diag"]))
+    # --- v2.2: button snap alignment (mirror ButtonSnap) ---
+    def snap(cx, cy, size, others, w, h, thr=7):
+        def best(centre, lines):
+            anchors = [centre - size / 2, centre, centre + size / 2]
+            hit = None
+            for line in lines:
+                for a in anchors:
+                    d = line - a
+                    if abs(d) <= thr and (hit is None or abs(d) < abs(hit[0])):
+                        hit = (d, line)
+            return hit
+        xl, yl = [w / 2], [h / 2]
+        for (ox, oy, os_) in others:
+            xl += [ox - os_ / 2, ox, ox + os_ / 2]
+            yl += [oy - os_ / 2, oy, oy + os_ / 2]
+        guides, x, y = [], cx, cy
+        hit = best(cx, xl)
+        if hit:
+            x += hit[0]; guides.append(("v", hit[1]))
+        hit = best(cy, yl)
+        if hit:
+            y += hit[0]; guides.append(("h", hit[1]))
+        return x, y, guides
+
+    # centre-to-centre snap within threshold
+    sx, sy, g = snap(103, 200, 58, [(100, 300, 58)], 852, 393)
+    check("snap centre aligns + guide", sx == 100 and any(a == "v" for a, _ in g))
+    # edge-to-edge: dragged left edge to other's right edge
+    sx, sy, g = snap(161, 200, 58, [(100, 300, 58)], 852, 393)
+    check("snap edge aligns", sx == 158 and ("v", 129) in g)
+    # beyond threshold: no snap, no guides
+    sx, sy, g = snap(120, 200, 58, [(100, 300, 58)], 852, 393)
+    check("snap beyond threshold free", sx == 120 and not [x for x in g if x[0] == "v"])
+    # canvas centre lines
+    sx, sy, g = snap(423, 193, 58, [], 852, 393)
+    check("snap canvas centre both axes",
+          sx == 426 and sy == 196.5 and len(g) == 2)
+    check("snap logic in swift + guides wired",
+          "enum ButtonSnap" in swift and "SnapGuide" in swift
+          and "onGuidesChanged" in swift
+          and "SnapGuidesView" in home_swift
+          and "收起面板" in home_swift
+          and "ExpandedHitButton" in swift)
+
+    # --- v2.2: per-game button layout storage ---
+    check("per-game layout key + global fallback",
+          'defaultsKey + "."' in swift and "storageKey" in swift
+          and "identitySeed" in swift
+          and "布局按游戏分别保存" in home_swift)
+
+    # --- v2.2: cover candidates (mirror GameStore) ---
+    def cover_paths(t1, t2, l1, l2):
+        paths = []
+        def add(p):
+            if p not in paths: paths.append(p)
+        exts = ["png", "jpg", "jpeg", "webp"]
+        def named(d, n):
+            if not n: return
+            if "." in n: add(f"{d}/{n}")
+            else:
+                for e in exts: add(f"{d}/{n}.{e}")
+        named("img/titles1", t1); named("img/titles", t1)
+        named("img/titles1", t2); named("img/titles", t2)
+        for f in sorted(l1):
+            if f.rsplit(".", 1)[-1].lower() in exts:
+                add(f"img/titles1/{f}")
+        for f in sorted(l2):
+            if f.rsplit(".", 1)[-1].lower() in exts:
+                add(f"img/titles/{f}")
+        return paths
+
+    cp = cover_paths("Title", None, ["B.png", "A.txt"], ["C.jpg"])
+    check("cover named title first (MV titles1)",
+          cp[0] == "img/titles1/Title.png"
+          and "img/titles/Title.png" in cp)
+    check("cover listing fallback sorted, images only",
+          cp.index("img/titles1/B.png") < cp.index("img/titles/C.jpg")
+          and not any(p.endswith(".txt") for p in cp))
+    check("cover no title -> listing only",
+          cover_paths(None, None, [], ["X.png"]) == ["img/titles/X.png"])
+    check("cover logic in store swift",
+          "coverCandidatePaths" in store_swift
+          and "title1Name" in store_swift
+          and "coverData" in store_swift)
+
+    # --- v2.2: library search/sort assembly (mirror) ---
+    def library_items(recents, query, sort_mode):
+        q = query.strip().lower()
+        items = [(i, g) for i, g in enumerate(recents)
+                 if not q or q in g[0].lower() or q in g[1].lower()]
+        if sort_mode == 1:
+            items.sort(key=lambda t: t[1][0])
+        else:
+            items.sort(key=lambda t: -t[1][2])
+        return items
+
+    recents = [("Beta", "MZ", 100), ("alpha", "MV", 300),
+               ("Gamma", "MZ", 200)]
+    li = library_items(recents, "", 0)
+    check("library sort last-played + original index",
+          [i for i, _ in li] == [1, 2, 0])
+    li = library_items(recents, "mz", 1)
+    check("library search engine + name sort",
+          [g[0] for _, g in li] == ["Beta", "Gamma"]
+          and [i for i, _ in li] == [0, 2])
+    check("library UI in home swift",
+          "UICollectionView" in home_swift
+          and "HeroCell" in home_swift
+          and "GameGridCell" in home_swift
+          and "contextMenuConfigurationForItemAt" in home_swift
+          and "removeRecentGame" in store_swift
+          and "libraryItems" in store_swift)
+
+    # --- v2.2: audio standard-pause strategy ---
+    check("audio strategy default pause + legacy keepalive",
+          "audioBackgroundStrategy" in swift
+          and "__rmSuspendAudioForBackground" in swift
+          and "standard-pause" in swift
+          and "handleBackgroundAudio" in swift
+          and "切后台声音恢复" in home_swift)
+    app_swift = open(os.path.join(os.path.dirname(swift_path),
+                                  "AppDelegate.swift"),
+                     encoding="utf-8").read()
+    check("audio session playback+mixWithOthers (Empo shape)",
+          app_swift.count("mixWithOthers") >= 3
+          and ".playback" in app_swift)
 
     # --- injected JS segments: raw-string + syntax + execution ---
     # Root cause 2026-12-30: bootstrap was the only injected

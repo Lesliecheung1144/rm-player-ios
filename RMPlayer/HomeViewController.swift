@@ -196,50 +196,127 @@ private final class ChoiceViewController: UITableViewController {
 }
 
 // MARK: - 读取 (library)
+//
+// v2.2 redesign. Diagnosis of the v2.0/v2.1 table: it was
+// a settings-style list, not a game library -- "继续游戏"
+// was one plain row among many, recent games were text
+// rows with a clock icon (nothing to recognise a game by),
+// import/diagnostics sat at the bottom, and there was no
+// search, sort, or way to remove a record. Now: a big
+// continue hero card with cover art, a cover grid for
+// recent games (long-press for actions), prominent import
+// in the nav bar, search + sort, and an empty-state guide.
 
-private final class LibraryViewController: UITableViewController {
+private final class LibraryViewController: UIViewController,
+    UICollectionViewDataSource, UICollectionViewDelegate,
+    UISearchResultsUpdating {
     weak var host: GameViewController?
+    private var collectionView: UICollectionView!
     private let statusLabel = UILabel()
     private let activity = UIActivityIndicatorView(style: .medium)
-
-    init() {
-        super.init(style: .insetGrouped)
-        title = "RM Player"
+    private var searchText = ""
+    private var sortMode: Int {
+        get {
+            UserDefaults.standard.integer(
+                forKey: "librarySortMode")
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: "librarySortMode")
+        }
     }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
+    private var items: [(index: Int, game: GameStore.RecentGame)] = []
+    private let coverCache = NSCache<NSString, UIImage>()
+    private var coverLoading: Set<String> = []
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        title = "RM Player"
+        view.backgroundColor = .systemGroupedBackground
+        navigationController?.navigationBar
+            .prefersLargeTitles = true
+
+        let search = UISearchController(
+            searchResultsController: nil)
+        search.searchResultsUpdater = self
+        search.obscuresBackgroundDuringPresentation = false
+        search.searchBar.placeholder = "搜索游戏"
+        navigationItem.searchController = search
+        navigationItem.hidesSearchBarWhenScrolling = false
+
+        let importItem = UIBarButtonItem(
+            image: UIImage(systemName: "folder.badge.plus"),
+            style: .plain, target: self,
+            action: #selector(importTapped))
+        importItem.accessibilityLabel = "选择游戏文件夹"
+        let sortItem = UIBarButtonItem(
+            image: UIImage(
+                systemName: "arrow.up.arrow.down"),
+            style: .plain, target: self,
+            action: #selector(sortTapped))
+        sortItem.accessibilityLabel = "排序"
+        let diagItem = UIBarButtonItem(
+            image: UIImage(systemName: "stethoscope"),
+            style: .plain, target: self,
+            action: #selector(diagTapped))
+        diagItem.accessibilityLabel = "诊断信息"
+        navigationItem.rightBarButtonItems =
+            [importItem, sortItem, diagItem]
+
+        collectionView = UICollectionView(
+            frame: .zero,
+            collectionViewLayout: makeLayout())
+        collectionView.backgroundColor = .clear
+        collectionView.dataSource = self
+        collectionView.delegate = self
+        collectionView.register(
+            HeroCell.self,
+            forCellWithReuseIdentifier: "hero")
+        collectionView.register(
+            GameGridCell.self,
+            forCellWithReuseIdentifier: "game")
+        collectionView.register(
+            EmptyCell.self,
+            forCellWithReuseIdentifier: "empty")
+        collectionView.register(
+            SectionHeader.self,
+            forSupplementaryViewOfKind:
+                UICollectionView.elementKindSectionHeader,
+            withReuseIdentifier: "header")
+        view.addSubview(collectionView)
+
         statusLabel.font = .preferredFont(forTextStyle: .footnote)
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0
         statusLabel.textAlignment = .center
-        let footer = UIView()
-        footer.addSubview(statusLabel)
-        footer.addSubview(activity)
+        view.addSubview(statusLabel)
+        view.addSubview(activity)
+
+        collectionView.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         activity.translatesAutoresizingMaskIntoConstraints = false
+        let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
+            collectionView.topAnchor.constraint(
+                equalTo: safe.topAnchor),
+            collectionView.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor),
+            collectionView.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor),
+            collectionView.bottomAnchor.constraint(
+                equalTo: statusLabel.topAnchor, constant: -4),
             statusLabel.leadingAnchor.constraint(
-                equalTo: footer.leadingAnchor, constant: 24),
+                equalTo: safe.leadingAnchor, constant: 24),
             statusLabel.trailingAnchor.constraint(
-                equalTo: footer.trailingAnchor, constant: -24),
-            statusLabel.topAnchor.constraint(
-                equalTo: footer.topAnchor, constant: 8),
+                equalTo: safe.trailingAnchor, constant: -24),
+            statusLabel.bottomAnchor.constraint(
+                equalTo: safe.bottomAnchor, constant: -6),
             activity.centerXAnchor.constraint(
-                equalTo: footer.centerXAnchor),
-            activity.topAnchor.constraint(
-                equalTo: statusLabel.bottomAnchor, constant: 8),
-            activity.bottomAnchor.constraint(
-                equalTo: footer.bottomAnchor, constant: -8),
+                equalTo: view.centerXAnchor),
+            activity.centerYAnchor.constraint(
+                equalTo: view.centerYAnchor),
         ])
-        footer.frame = CGRect(x: 0, y: 0,
-                              width: view.bounds.width,
-                              height: 72)
-        tableView.tableFooterView = footer
+        reload()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -248,149 +325,550 @@ private final class LibraryViewController: UITableViewController {
     }
 
     func reload() {
-        if isViewLoaded { tableView.reloadData() }
+        items = GameStore.libraryItems(
+            GameStore.shared.recentGames,
+            query: searchText, sortMode: sortMode)
+        if isViewLoaded {
+            collectionView.reloadData()
+        }
     }
 
     func setStatus(_ message: String?) {
-        statusLabel.text = message
+        if isViewLoaded { statusLabel.text = message }
     }
 
     func setBusy(_ busy: Bool) {
+        guard isViewLoaded else { return }
         if busy { activity.startAnimating() }
         else { activity.stopAnimating() }
     }
 
-    private var currentGameName: String? {
-        GameStore.shared.savedDisplayName
+    func updateSearchResults(
+        for searchController: UISearchController) {
+        searchText = searchController.searchBar.text ?? ""
+        reload()
     }
 
-    private var currentEngine: String {
-        if let engine = host?.lastCandidate?.engine {
-            return engine
+    @objc private func importTapped() {
+        host?.pickFolderFromHome()
+    }
+
+    @objc private func diagTapped() {
+        host?.showHomeDiagnostics()
+    }
+
+    @objc private func sortTapped() {
+        let alert = UIAlertController(
+            title: "排序", message: nil,
+            preferredStyle: .actionSheet)
+        for (mode, name) in [(0, "最近游玩"), (1, "名称")] {
+            alert.addAction(UIAlertAction(
+                title: (sortMode == mode ? "✓ " : "　") + name,
+                style: .default) { [weak self] _ in
+                self?.sortMode = mode
+                self?.reload()
+            })
         }
-        let recent = GameStore.shared.recentGames
-        if let first = recent.first, !first.engine.isEmpty {
-            return first.engine
+        alert.addAction(UIAlertAction(
+            title: "取消", style: .cancel))
+        if let pop = alert.popoverPresentationController {
+            pop.barButtonItem = navigationItem
+                .rightBarButtonItems?[1]
         }
-        return ""
+        present(alert, animated: true)
     }
 
-    override func numberOfSections(
-        in tableView: UITableView) -> Int { 3 }
+    // MARK: Layout
 
-    override func tableView(
-        _ tableView: UITableView,
-        titleForHeaderInSection section: Int) -> String? {
-        ["当前游戏", "最近游戏", "操作"][section]
-    }
-
-    override func tableView(
-        _ tableView: UITableView,
-        titleForFooterInSection section: Int) -> String? {
-        section == 0
-            ? "只选最外层文件夹即可，壳会自动查找游戏根目录；"
-              + "游戏文件在原位置读取，不复制数据。"
-            : nil
-    }
-
-    override func tableView(
-        _ tableView: UITableView,
-        numberOfRowsInSection section: Int) -> Int {
-        switch section {
-        case 0: return 2
-        case 1:
-            return max(GameStore.shared.recentGames.count, 1)
-        default: return 2
+    private func makeLayout()
+        -> UICollectionViewCompositionalLayout {
+        UICollectionViewCompositionalLayout {
+            [weak self] section, env in
+            let width = env.container.contentSize.width
+            if section == 0 {
+                let item = NSCollectionLayoutItem(
+                    layoutSize: NSCollectionLayoutSize(
+                        widthDimension: .fractionalWidth(1),
+                        heightDimension: .fractionalHeight(1)))
+                let group = NSCollectionLayoutGroup.horizontal(
+                    layoutSize: NSCollectionLayoutSize(
+                        widthDimension: .fractionalWidth(1),
+                        heightDimension: .absolute(210)),
+                    subitems: [item])
+                let s = NSCollectionLayoutSection(group: group)
+                s.contentInsets = NSDirectionalEdgeInsets(
+                    top: 12, leading: 16, bottom: 8,
+                    trailing: 16)
+                return s
+            }
+            let columns = width > 700 ? 4 : (width > 480 ? 3 : 2)
+            let item = NSCollectionLayoutItem(
+                layoutSize: NSCollectionLayoutSize(
+                    widthDimension: .fractionalWidth(
+                        1.0 / CGFloat(columns)),
+                    heightDimension: .fractionalHeight(1)))
+            item.contentInsets = NSDirectionalEdgeInsets(
+                top: 0, leading: 6, bottom: 0, trailing: 6)
+            let group = NSCollectionLayoutGroup.horizontal(
+                layoutSize: NSCollectionLayoutSize(
+                    widthDimension: .fractionalWidth(1),
+                    heightDimension: .absolute(196)),
+                subitems: [item])
+            let s = NSCollectionLayoutSection(group: group)
+            s.contentInsets = NSDirectionalEdgeInsets(
+                top: 4, leading: 10, bottom: 16,
+                trailing: 10)
+            s.interGroupSpacing = 14
+            let header = NSCollectionLayoutBoundarySupplementaryItem(
+                layoutSize: NSCollectionLayoutSize(
+                    widthDimension: .fractionalWidth(1),
+                    heightDimension: .absolute(34)),
+                elementKind: UICollectionView
+                    .elementKindSectionHeader,
+                alignment: .top)
+            s.boundarySupplementaryItems = [header]
+            _ = self
+            return s
         }
     }
 
-    override func tableView(
-        _ tableView: UITableView,
-        cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        switch indexPath.section {
-        case 0:
-            if indexPath.row == 0 {
-                let name = currentGameName ?? "尚未选择游戏"
-                var detail = currentEngine
-                if let counts = host?.lastCandidate?.subdirCounts {
-                    let img = counts["img"] ?? -1
-                    if img >= 0 {
-                        detail += detail.isEmpty ? "" : " · "
-                        detail += "图片 \(img) 张"
+    // MARK: Data
+
+    private var hasCurrentGame: Bool {
+        GameStore.shared.savedDisplayName != nil
+    }
+
+    func numberOfSections(
+        in collectionView: UICollectionView) -> Int { 2 }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        numberOfItemsInSection section: Int) -> Int {
+        if section == 0 { return 1 }
+        return items.isEmpty ? 1 : items.count
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        viewForSupplementaryElementOfKind kind: String,
+        at indexPath: IndexPath)
+        -> UICollectionReusableView {
+        let header = collectionView
+            .dequeueReusableSupplementaryView(
+                ofKind: kind, withReuseIdentifier: "header",
+                for: indexPath) as! SectionHeader
+        header.label.text = items.isEmpty
+            ? "游戏库" : "最近游戏（长按更多操作）"
+        return header
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        cellForItemAt indexPath: IndexPath)
+        -> UICollectionViewCell {
+        if indexPath.section == 0 {
+            let cell = collectionView.dequeueReusableCell(
+                withReuseIdentifier: "hero",
+                for: indexPath) as! HeroCell
+            configureHero(cell)
+            return cell
+        }
+        if items.isEmpty {
+            let cell = collectionView.dequeueReusableCell(
+                withReuseIdentifier: "empty",
+                for: indexPath) as! EmptyCell
+            cell.onImport = { [weak self] in
+                self?.host?.pickFolderFromHome()
+            }
+            return cell
+        }
+        let item = items[indexPath.item]
+        let cell = collectionView.dequeueReusableCell(
+            withReuseIdentifier: "game",
+            for: indexPath) as! GameGridCell
+        cell.configure(
+            name: item.game.displayName,
+            detail: detailText(for: item.game),
+            cover: coverImage(for: item))
+        return cell
+    }
+
+    private func detailText(
+        for game: GameStore.RecentGame) -> String {
+        var parts: [String] = []
+        if !game.engine.isEmpty { parts.append(game.engine) }
+        if game.lastPlayed.timeIntervalSince1970 > 0 {
+            let f = DateFormatter()
+            f.dateFormat = "MM-dd HH:mm"
+            parts.append(f.string(from: game.lastPlayed))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func configureHero(_ cell: HeroCell) {
+        let name = GameStore.shared.savedDisplayName
+        let running = host?.isGameRunning == true
+            && host?.pageLoaded == true
+        var detail = ""
+        if let engine = host?.lastCandidate?.engine,
+           !engine.isEmpty {
+            detail = engine
+        } else if let first = GameStore.shared
+            .recentGames.first, !first.engine.isEmpty {
+            detail = first.engine
+        }
+        if let counts = host?.lastCandidate?.subdirCounts,
+           let img = counts["img"], img >= 0 {
+            detail += detail.isEmpty ? "" : " · "
+            detail += "图片 \(img) 张"
+        }
+        cell.configure(
+            name: name ?? "尚未选择游戏",
+            detail: name == nil
+                ? "点右上角文件夹图标，或下方按钮选择"
+                  + "游戏最外层文件夹"
+                : detail,
+            buttonTitle: name == nil
+                ? "选择游戏文件夹"
+                : (running ? "回到游戏" : "继续游戏"),
+            cover: items.first.flatMap { coverImage(for: $0) })
+        cell.onAction = { [weak self] in
+            guard let self = self else { return }
+            if GameStore.shared.savedDisplayName == nil {
+                self.host?.pickFolderFromHome()
+            } else {
+                self.host?.continueGame()
+            }
+        }
+    }
+
+    /// Async cover load with thumbnail cache; placeholder
+    /// (nil) until loaded, silent on failure.
+    private func coverImage(
+        for item: (index: Int, game: GameStore.RecentGame))
+        -> UIImage? {
+        let key = (item.game.displayName + "|"
+            + item.game.relativePath) as NSString
+        if let cached = coverCache.object(forKey: key) {
+            return cached
+        }
+        let keyString = key as String
+        if !coverLoading.contains(keyString) {
+            coverLoading.insert(keyString)
+            let index = item.index
+            DispatchQueue.global(qos: .utility).async {
+                [weak self] in
+                let data = GameStore.shared
+                    .coverData(forRecentAt: index)
+                var thumb: UIImage?
+                if let data = data,
+                   let image = UIImage(data: data) {
+                    thumb = Self.thumbnail(image, max: 480)
+                }
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.coverLoading.remove(keyString)
+                    if let thumb = thumb {
+                        self.coverCache.setObject(
+                            thumb, forKey: key)
+                        self.collectionView.reloadData()
                     }
                 }
-                let cell = makeCell(
-                    tableView, title: name,
-                    detail: detail.isEmpty ? nil : detail,
-                    symbol: "gamecontroller")
-                cell.selectionStyle = .none
-                return cell
             }
-            let running = host?.isGameRunning == true
-                && host?.pageLoaded == true
-            return makeCell(
-                tableView,
-                title: running ? "回到游戏" : "继续游戏",
-                symbol: "play.circle.fill",
-                titleColor: .systemBlue)
-        case 1:
-            let recent = GameStore.shared.recentGames
-            if recent.isEmpty {
-                let cell = makeCell(
-                    tableView, title: "暂无记录",
-                    symbol: "clock")
-                cell.selectionStyle = .none
-                cell.textLabel?.textColor = .secondaryLabel
-                return cell
+        }
+        return nil
+    }
+
+    private static func thumbnail(
+        _ image: UIImage, max: CGFloat) -> UIImage {
+        let size = image.size
+        guard size.width > max || size.height > max,
+              size.width > 0, size.height > 0 else {
+            return image
+        }
+        let scale = min(max / size.width, max / size.height)
+        let target = CGSize(width: size.width * scale,
+                            height: size.height * scale)
+        return UIGraphicsImageRenderer(size: target)
+            .image { _ in
+                image.draw(in: CGRect(origin: .zero,
+                                      size: target))
             }
-            let game = recent[indexPath.row]
-            let formatter = DateFormatter()
-            formatter.dateFormat = "MM-dd HH:mm"
-            var detail = game.engine
-            if game.lastPlayed.timeIntervalSince1970 > 0 {
-                detail += detail.isEmpty ? "" : " · "
-                detail += formatter.string(from: game.lastPlayed)
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        didSelectItemAt indexPath: IndexPath) {
+        guard indexPath.section == 1,
+              !items.isEmpty else { return }
+        host?.selectRecentGame(at: items[indexPath.item].index)
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        contextMenuConfigurationForItemAt indexPath: IndexPath,
+        point: CGPoint) -> UIContextMenuConfiguration? {
+        guard indexPath.section == 1,
+              !items.isEmpty else { return nil }
+        let item = items[indexPath.item]
+        return UIContextMenuConfiguration(
+            identifier: nil, previewProvider: nil) {
+            [weak self] _ in
+            let launch = UIAction(
+                title: "启动",
+                image: UIImage(systemName: "play.fill")) { _ in
+                self?.host?.selectRecentGame(at: item.index)
             }
-            return makeCell(tableView, title: game.displayName,
-                            detail: detail.isEmpty ? nil : detail,
-                            symbol: "clock.arrow.circlepath",
-                            accessory: .disclosureIndicator)
-        default:
-            if indexPath.row == 0 {
-                return makeCell(
-                    tableView,
-                    title: currentGameName == nil
-                        ? "选择游戏文件夹" : "更换游戏文件夹",
-                    symbol: "folder.badge.plus",
-                    accessory: .disclosureIndicator)
+            let info = UIAction(
+                title: "游戏信息",
+                image: UIImage(systemName: "info.circle")) { _ in
+                self?.showInfo(for: item.game)
             }
-            return makeCell(tableView, title: "诊断信息",
-                            symbol: "stethoscope",
-                            accessory: .disclosureIndicator)
+            let remove = UIAction(
+                title: "移除记录",
+                image: UIImage(systemName: "trash"),
+                attributes: .destructive) { _ in
+                GameStore.shared.removeRecentGame(
+                    at: item.index)
+                self?.reload()
+            }
+            return UIMenu(children: [launch, info, remove])
         }
     }
 
-    override func tableView(
-        _ tableView: UITableView,
-        didSelectRowAt indexPath: IndexPath) {
-        tableView.deselectRow(at: indexPath, animated: true)
-        switch (indexPath.section, indexPath.row) {
-        case (0, 1):
-            host?.continueGame()
-        case (1, let row):
-            if !GameStore.shared.recentGames.isEmpty {
-                host?.selectRecentGame(at: row)
-            }
-        case (2, 0):
-            host?.pickFolderFromHome()
-        case (2, 1):
-            host?.showHomeDiagnostics()
-        default:
-            break
-        }
+    private func showInfo(for game: GameStore.RecentGame) {
+        let alert = UIAlertController(
+            title: game.displayName,
+            message: detailText(for: game)
+                + "\n移除记录只删列表条目，不删游戏文件与存档。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(
+            title: "好", style: .default))
+        present(alert, animated: true)
     }
 }
 
+private final class SectionHeader: UICollectionReusableView {
+    let label = UILabel()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        label.font = .preferredFont(forTextStyle: .headline)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(
+                equalTo: leadingAnchor, constant: 6),
+            label.bottomAnchor.constraint(
+                equalTo: bottomAnchor, constant: -4),
+        ])
+    }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+private final class HeroCell: UICollectionViewCell {
+    var onAction: (() -> Void)?
+    private let coverView = UIImageView()
+    private let nameLabel = UILabel()
+    private let detailLabel = UILabel()
+    private let button = UIButton(type: .system)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        contentView.backgroundColor = .secondarySystemGroupedBackground
+        contentView.layer.cornerRadius = 18
+        contentView.clipsToBounds = true
+        coverView.contentMode = .scaleAspectFill
+        coverView.clipsToBounds = true
+        coverView.backgroundColor = .tertiarySystemFill
+        nameLabel.font = .preferredFont(forTextStyle: .title2)
+        nameLabel.numberOfLines = 2
+        detailLabel.font = .preferredFont(
+            forTextStyle: .subheadline)
+        detailLabel.textColor = .secondaryLabel
+        detailLabel.numberOfLines = 2
+        var config = UIButton.Configuration.filled()
+        config.cornerStyle = .capsule
+        config.image = UIImage(systemName: "play.fill")
+        config.imagePadding = 6
+        button.configuration = config
+        button.titleLabel?.font = .boldSystemFont(ofSize: 17)
+        button.addAction(UIAction { [weak self] _ in
+            self?.onAction?()
+        }, for: .touchUpInside)
+        for v in [coverView, nameLabel, detailLabel, button] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            coverView.topAnchor.constraint(
+                equalTo: contentView.topAnchor),
+            coverView.leadingAnchor.constraint(
+                equalTo: contentView.leadingAnchor),
+            coverView.trailingAnchor.constraint(
+                equalTo: contentView.trailingAnchor),
+            coverView.heightAnchor.constraint(
+                equalTo: contentView.heightAnchor,
+                multiplier: 0.52),
+            nameLabel.topAnchor.constraint(
+                equalTo: coverView.bottomAnchor, constant: 10),
+            nameLabel.leadingAnchor.constraint(
+                equalTo: contentView.leadingAnchor,
+                constant: 16),
+            nameLabel.trailingAnchor.constraint(
+                equalTo: contentView.trailingAnchor,
+                constant: -16),
+            detailLabel.topAnchor.constraint(
+                equalTo: nameLabel.bottomAnchor, constant: 2),
+            detailLabel.leadingAnchor.constraint(
+                equalTo: nameLabel.leadingAnchor),
+            detailLabel.trailingAnchor.constraint(
+                equalTo: nameLabel.trailingAnchor),
+            button.leadingAnchor.constraint(
+                equalTo: nameLabel.leadingAnchor),
+            button.bottomAnchor.constraint(
+                equalTo: contentView.bottomAnchor,
+                constant: -14),
+            button.heightAnchor.constraint(
+                equalToConstant: 44),
+            button.widthAnchor.constraint(
+                greaterThanOrEqualToConstant: 160),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(name: String, detail: String,
+                   buttonTitle: String, cover: UIImage?) {
+        nameLabel.text = name
+        detailLabel.text = detail
+        button.configuration?.title = buttonTitle
+        coverView.image = cover
+            ?? UIImage(systemName: "gamecontroller.fill")
+        coverView.contentMode = cover == nil
+            ? .center : .scaleAspectFill
+        coverView.tintColor = .tertiaryLabel
+    }
+}
+
+private final class GameGridCell: UICollectionViewCell {
+    private let coverView = UIImageView()
+    private let nameLabel = UILabel()
+    private let detailLabel = UILabel()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        coverView.contentMode = .scaleAspectFill
+        coverView.clipsToBounds = true
+        coverView.backgroundColor = .tertiarySystemFill
+        coverView.layer.cornerRadius = 12
+        nameLabel.font = .preferredFont(
+            forTextStyle: .subheadline)
+        nameLabel.numberOfLines = 2
+        detailLabel.font = .preferredFont(
+            forTextStyle: .caption1)
+        detailLabel.textColor = .secondaryLabel
+        detailLabel.numberOfLines = 1
+        for v in [coverView, nameLabel, detailLabel] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            coverView.topAnchor.constraint(
+                equalTo: contentView.topAnchor),
+            coverView.leadingAnchor.constraint(
+                equalTo: contentView.leadingAnchor),
+            coverView.trailingAnchor.constraint(
+                equalTo: contentView.trailingAnchor),
+            coverView.heightAnchor.constraint(
+                equalTo: coverView.widthAnchor,
+                multiplier: 0.72),
+            nameLabel.topAnchor.constraint(
+                equalTo: coverView.bottomAnchor, constant: 6),
+            nameLabel.leadingAnchor.constraint(
+                equalTo: contentView.leadingAnchor,
+                constant: 2),
+            nameLabel.trailingAnchor.constraint(
+                equalTo: contentView.trailingAnchor,
+                constant: -2),
+            detailLabel.topAnchor.constraint(
+                equalTo: nameLabel.bottomAnchor, constant: 1),
+            detailLabel.leadingAnchor.constraint(
+                equalTo: nameLabel.leadingAnchor),
+            detailLabel.trailingAnchor.constraint(
+                equalTo: nameLabel.trailingAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(name: String, detail: String,
+                   cover: UIImage?) {
+        nameLabel.text = name
+        detailLabel.text = detail
+        coverView.image = cover
+            ?? UIImage(systemName: "gamecontroller")
+        coverView.contentMode = cover == nil
+            ? .center : .scaleAspectFill
+        coverView.tintColor = .tertiaryLabel
+    }
+}
+
+private final class EmptyCell: UICollectionViewCell {
+    var onImport: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        let icon = UIImageView(image: UIImage(
+            systemName: "folder.badge.plus"))
+        icon.tintColor = .tertiaryLabel
+        icon.contentMode = .center
+        let label = UILabel()
+        label.text = "还没有游戏\n选择游戏最外层文件夹即可，"
+            + "壳会自动查找游戏根目录，文件在原位置读取不复制。"
+        label.font = .preferredFont(forTextStyle: .body)
+        label.textColor = .secondaryLabel
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        var config = UIButton.Configuration.filled()
+        config.cornerStyle = .capsule
+        config.title = "选择游戏文件夹"
+        let button = UIButton(configuration: config)
+        button.addAction(UIAction { [weak self] _ in
+            self?.onImport?()
+        }, for: .touchUpInside)
+        let stack = UIStackView(
+            arrangedSubviews: [icon, label, button])
+        stack.axis = .vertical
+        stack.spacing = 14
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(
+                equalTo: contentView.centerXAnchor),
+            stack.centerYAnchor.constraint(
+                equalTo: contentView.centerYAnchor),
+            stack.leadingAnchor.constraint(
+                greaterThanOrEqualTo: contentView.leadingAnchor,
+                constant: 24),
+            stack.trailingAnchor.constraint(
+                lessThanOrEqualTo: contentView.trailingAnchor,
+                constant: -24),
+            icon.heightAnchor.constraint(equalToConstant: 52),
+            button.heightAnchor.constraint(equalToConstant: 44),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
 // MARK: - 设置 (settings)
 
 private final class SettingsViewController: UITableViewController {
@@ -441,7 +919,7 @@ private final class SettingsViewController: UITableViewController {
     override func tableView(
         _ tableView: UITableView,
         numberOfRowsInSection section: Int) -> Int {
-        [2, 4, 2, 5, 1, 2][section]
+        [2, 4, 2, 6, 1, 2][section]
     }
 
     override func tableView(
@@ -530,6 +1008,12 @@ private final class SettingsViewController: UITableViewController {
             return makeCell(tableView, title: "立即释放内存",
                             symbol: "memorychip",
                             accessory: .disclosureIndicator)
+        case (3, 5):
+            return makeCell(
+                tableView, title: "切后台声音恢复",
+                detail: host.audioBackgroundStrategyName,
+                symbol: "speaker.wave.2",
+                accessory: .disclosureIndicator)
         case (4, 0):
             return makeCell(tableView, title: "清除存档数据…",
                             symbol: "trash",
@@ -611,6 +1095,24 @@ private final class SettingsViewController: UITableViewController {
             host.copyLogFromSettings(compact: false)
         case (3, 4):
             host.releaseMemoryFromSettings()
+        case (3, 5):
+            let choice = ChoiceViewController(
+                title: "切后台声音恢复",
+                options: [
+                    ("标准暂停",
+                     "切后台先暂停音频、回前台恢复（默认，"
+                     + "参考 Empo 启动器）"),
+                    ("保活（旧）",
+                     "后台循环近静音保活音频会话"
+                     + "（v2.1 以前的方式）"),
+                ],
+                selected: host.audioBackgroundStrategy) {
+                [weak self] mode in
+                self?.host?.audioBackgroundStrategy = mode
+                self?.reload()
+            }
+            navigationController?.pushViewController(
+                choice, animated: true)
         case (4, 0):
             host.clearSavesFromSettings()
         default:
@@ -648,7 +1150,7 @@ private final class VirtualKeySettingsViewController:
         preview.applyLayout(VirtualKeyLayout.load())
         container.addSubview(preview)
         let caption = UILabel()
-        caption.text = "预览（横屏游戏内效果）"
+        caption.text = "预览（横屏游戏内效果）· 布局按游戏分别保存"
         caption.font = .preferredFont(forTextStyle: .footnote)
         caption.textColor = .secondaryLabel
         caption.textAlignment = .center
@@ -798,6 +1300,47 @@ private final class VirtualKeySettingsViewController:
     }
 }
 
+/// Dashed XY alignment guides drawn over the editor
+/// canvas while dragging (v2.2). Non-interactive.
+private final class SnapGuidesView: UIView {
+    var guides: [SnapGuide] = [] {
+        didSet { setNeedsDisplay() }
+    }
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+    }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext(),
+              !guides.isEmpty else { return }
+        ctx.setStrokeColor(
+            UIColor.systemYellow.cgColor)
+        ctx.setLineWidth(1)
+        ctx.setLineDash(phase: 0, lengths: [6, 4])
+        for g in guides {
+            ctx.beginPath()
+            if g.vertical {
+                ctx.move(to: CGPoint(
+                    x: CGFloat(g.position), y: 0))
+                ctx.addLine(to: CGPoint(
+                    x: CGFloat(g.position),
+                    y: bounds.height))
+            } else {
+                ctx.move(to: CGPoint(
+                    x: 0, y: CGFloat(g.position)))
+                ctx.addLine(to: CGPoint(
+                    x: bounds.width,
+                    y: CGFloat(g.position)))
+            }
+            ctx.strokePath()
+        }
+    }
+}
+
 // MARK: - 按钮布局编辑器
 
 /// Full-screen landscape editor (v2.1): drag any
@@ -813,6 +1356,9 @@ private final class ButtonLayoutEditorViewController:
         VirtualKeyLayout.load()
     private var selectedID: String?
     private let canvas = VirtualKeysView(frame: .zero)
+    private let guidesView = SnapGuidesView()
+    private let panel = UIView()
+    private var panelCollapsed = false
     private let warningLabel = UILabel()
     private let sizeSlider = UISlider()
     private let opacitySlider = UISlider()
@@ -842,7 +1388,11 @@ private final class ButtonLayoutEditorViewController:
             self.items[idx] = self.items[idx].clamped()
             self.persist()
         }
+        canvas.onGuidesChanged = { [weak self] guides in
+            self?.guidesView.guides = guides
+        }
         view.addSubview(canvas)
+        view.addSubview(guidesView)
 
         let bar = UIStackView()
         bar.axis = .horizontal
@@ -870,15 +1420,21 @@ private final class ButtonLayoutEditorViewController:
         bar.addArrangedSubview(barButton("删除") {
             [weak self] in self?.deleteSelected()
         })
+        bar.addArrangedSubview(barButton("收起面板") {
+            [weak self] in self?.togglePanel()
+        })
         selectionLabel.textColor = .white
         selectionLabel.font = .systemFont(ofSize: 13)
         bar.addArrangedSubview(selectionLabel)
         view.addSubview(bar)
 
+        panel.backgroundColor = UIColor(white: 0, alpha: 0.55)
+        panel.layer.cornerRadius = 14
+        view.addSubview(panel)
         warningLabel.textColor = .systemYellow
         warningLabel.font = .systemFont(ofSize: 12)
         warningLabel.numberOfLines = 1
-        view.addSubview(warningLabel)
+        panel.addSubview(warningLabel)
 
         for (slider, label, text, lo, hi) in [
             (sizeSlider, sizeLabel, "大小", Float(36),
@@ -891,8 +1447,8 @@ private final class ButtonLayoutEditorViewController:
             label.text = text
             label.textColor = .white
             label.font = .systemFont(ofSize: 13)
-            view.addSubview(label)
-            view.addSubview(slider)
+            panel.addSubview(label)
+            panel.addSubview(slider)
         }
         sizeSlider.addAction(UIAction { [weak self] _ in
             self?.applyPanel(size: Double(
@@ -905,6 +1461,9 @@ private final class ButtonLayoutEditorViewController:
 
         canvas.translatesAutoresizingMaskIntoConstraints =
             false
+        guidesView.translatesAutoresizingMaskIntoConstraints =
+            false
+        panel.translatesAutoresizingMaskIntoConstraints = false
         bar.translatesAutoresizingMaskIntoConstraints = false
         warningLabel.translatesAutoresizingMaskIntoConstraints =
             false
@@ -922,18 +1481,39 @@ private final class ButtonLayoutEditorViewController:
                 equalTo: view.topAnchor),
             canvas.bottomAnchor.constraint(
                 equalTo: view.bottomAnchor),
+            guidesView.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor),
+            guidesView.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor),
+            guidesView.topAnchor.constraint(
+                equalTo: view.topAnchor),
+            guidesView.bottomAnchor.constraint(
+                equalTo: view.bottomAnchor),
+            panel.leadingAnchor.constraint(
+                equalTo: safe.leadingAnchor, constant: 8),
+            panel.trailingAnchor.constraint(
+                lessThanOrEqualTo: safe.trailingAnchor,
+                constant: -8),
+            panel.bottomAnchor.constraint(
+                equalTo: safe.bottomAnchor, constant: -6),
             bar.leadingAnchor.constraint(
                 equalTo: safe.leadingAnchor, constant: 12),
             bar.topAnchor.constraint(
                 equalTo: safe.topAnchor, constant: 6),
             warningLabel.leadingAnchor.constraint(
-                equalTo: safe.leadingAnchor, constant: 12),
+                equalTo: panel.leadingAnchor, constant: 12),
+            warningLabel.trailingAnchor.constraint(
+                lessThanOrEqualTo: panel.trailingAnchor,
+                constant: -12),
             warningLabel.topAnchor.constraint(
-                equalTo: bar.bottomAnchor, constant: 4),
+                equalTo: panel.topAnchor, constant: 6),
             sizeLabel.leadingAnchor.constraint(
-                equalTo: safe.leadingAnchor, constant: 12),
+                equalTo: panel.leadingAnchor, constant: 12),
+            sizeLabel.topAnchor.constraint(
+                equalTo: warningLabel.bottomAnchor,
+                constant: 6),
             sizeLabel.bottomAnchor.constraint(
-                equalTo: safe.bottomAnchor, constant: -10),
+                equalTo: panel.bottomAnchor, constant: -10),
             sizeSlider.leadingAnchor.constraint(
                 equalTo: sizeLabel.trailingAnchor,
                 constant: 8),
@@ -967,6 +1547,11 @@ private final class ButtonLayoutEditorViewController:
         }
     }
 
+    private func togglePanel() {
+        panelCollapsed.toggle()
+        panel.isHidden = panelCollapsed
+    }
+
     private func persist() {
         VirtualKeyLayout.save(items)
         host?.applyVirtualKeysSetting()
@@ -988,7 +1573,7 @@ private final class ButtonLayoutEditorViewController:
         }
         warningLabel.text = clash
             ? "⚠ 有按钮在右上 ☰ 区域，游戏内会被 ☰ 挡住"
-            : "拖动按钮调整位置，点选后可改大小/透明度/标签"
+            : "拖动按钮调整位置（靠近其它按钮自动对齐吸附），点选后可改大小/透明度/标签"
     }
 
     private var selectedIndex: Int? {

@@ -169,9 +169,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     /// Current output route for diagnostics: recovery can
     /// complete in JS (isPlaying=true) yet stay inaudible if
-    /// the route points nowhere (device v1.13). .playback
-    /// without mixWithOthers is intentional (game audio should
-    /// not mix under other apps); log where it actually goes.
+    /// the route points nowhere (device v1.13). v2.2 follows
+    /// the Empo launcher's session shape: .playback with
+    /// .mixWithOthers, so activating our session does not
+    /// fight other apps' audio for the route; log where it
+    /// actually goes.
     static func audioRouteDescription() -> String {
         let session = AVAudioSession.sharedInstance()
         let outputs = session.currentRoute.outputs.map {
@@ -229,7 +231,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 false, options: .notifyOthersOnDeactivation)
         }
         step("playback") {
-            try session.setCategory(.playback, mode: .default)
+            try session.setCategory(.playback, mode: .default,
+                                    options: [.mixWithOthers])
         }
         step("activate-playback") { try session.setActive(true) }
         return steps.joined(separator: " ") + " route=" +
@@ -240,7 +243,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     static func activatePlaybackAudioSession() -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default)
+            try session.setCategory(.playback, mode: .default,
+                                    options: [.mixWithOthers])
             try session.setActive(true)
             return true
         } catch {
