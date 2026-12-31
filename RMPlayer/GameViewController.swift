@@ -192,6 +192,35 @@ final class GameViewController: UIViewController,
             ? "保活（旧）" : "标准暂停"
     }
 
+    /// Native audio fallback (v2.3): when the WebAudio
+    /// output route in WebContent is dead (peak=0 after
+    /// hard reset, device v2.2), BGM/BGS/SE move to a
+    /// native AVAudioEngine player. Default auto-on;
+    /// turning it off restores the JS-only chain
+    /// (JS fallback, then reload prompt).
+    var nativeAudioFallbackEnabled: Bool {
+        get {
+            UserDefaults.standard.object(
+                forKey: "nativeAudioFallbackEnabled")
+                as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue,
+                forKey: "nativeAudioFallbackEnabled")
+            webView?.evaluateJavaScript(
+                "window.__rmSetNativeAudioEnabled && " +
+                "window.__rmSetNativeAudioEnabled(" +
+                "\(newValue ? "true" : "false"));",
+                completionHandler: nil)
+            if !newValue {
+                nativeAudio.stopAll(why: "setting off")
+            }
+        }
+    }
+
+    let nativeAudio = NativeAudioFallbackPlayer()
+
     var appVersionText: String {
         let version = Bundle.main.infoDictionary?[
             "CFBundleShortVersionString"] as? String ?? "?"
@@ -249,6 +278,11 @@ final class GameViewController: UIViewController,
             NotificationCenter.default.addObserver(
                 forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.scheduleAudioRecovery(reason: reason)
+            }
+        }
+        nativeAudio.log = { [weak self] line in
+            DispatchQueue.main.async {
+                self?.recordNativeDiagnostic(line)
             }
         }
         buildMenuButton()
@@ -402,7 +436,8 @@ final class GameViewController: UIViewController,
                                     diag: Bool,
                                     physicalMemoryMB: Int,
                                     imageFileCount: Int,
-                                    previousTermination: String) -> String {
+                                    previousTermination: String,
+                                    nativeAudioEnabled: Bool = true) -> String {
         // RAW string: the JS below contains backslash
         // escapes like split('\n'). In a plain Swift multiline
         // string, \n becomes a literal newline inside the JS
@@ -429,6 +464,8 @@ final class GameViewController: UIViewController,
       var __rmPhysicalMemoryMB = \#(physicalMemoryMB);
       var __rmImageFileCount = \#(imageFileCount);
       var __rmPreviousTermination = "\#(previousTermination)";
+      var __rmNativeAudioEnabled =
+        \#(nativeAudioEnabled ? "true" : "false");
       // Plugin empty-parameter guard: some plugins JSON.parse a
       // parameter that is empty/missing in web mode and the whole
       // game dies at boot (device 2026-12-30 MZ game:
@@ -1433,8 +1470,10 @@ final class GameViewController: UIViewController,
                 gain.gain.value.toFixed(2) +
                 ' tried=' + tried.join(',') +
                 ' state=' + ctx.state);
-              __rmNotifyNativeAudio({ type: 'audio-ok',
-                via: 'fallback-' + kind });
+              // No audio-ok here: scheduling a buffer is
+              // not evidence of audible output (v2.2 log
+              // contradiction). audio-ok is sent only
+              // after the peak check below verifies it.
               return true;
             })
             .catch(function(e) {
@@ -1469,18 +1508,164 @@ final class GameViewController: UIViewController,
           bgs: __rmFallback.bgs
             ? __rmFallback.bgs.name : null };
       };
+      // Native audio takeover (v2.3): device v2.2 proved
+      // the whole WebAudio output route in WebContent can
+      // be dead (engine + fresh JS fallback both peak=0
+      // after hard reset). Native AVAudioEngine playback
+      // in the shell process is the remaining route short
+      // of a page reload. JS owns detection and track
+      // sync; native owns decode + rendering.
+      var __rmNativeActive = false;
+      var __rmNativePending = false;
+      function __rmEncryptionKey() {
+        try {
+          if (window.Decrypter &&
+              Decrypter._encryptionKey) {
+            return Decrypter._encryptionKey;
+          }
+          if (window.$dataSystem &&
+              $dataSystem.encryptionKey) {
+            return $dataSystem.encryptionKey;
+          }
+        } catch (e) {}
+        return null;
+      }
+      function __rmTrackPayload(kind, track) {
+        if (!track || !track.name) return null;
+        return {
+          kind: kind, name: track.name,
+          volume: __rmFallbackVolume(kind, track),
+          pan: track.pan || 0,
+          pitch: track.pitch || 100 };
+      }
+      function __rmStartNativeAudio(why) {
+        if (!__rmNativeAudioEnabled) {
+          __rmDiagLog('audio: native fallback disabled ' +
+            'in settings, not starting (' + why + ')',
+            'warn');
+          return false;
+        }
+        if (__rmNativeActive || __rmNativePending) {
+          __rmDiagLog('audio: native fallback already ' +
+            (__rmNativeActive ? 'active' : 'pending') +
+            ' (' + why + ')');
+          return true;
+        }
+        var am = window.AudioManager || {};
+        var bgm = __rmTrackPayload('bgm', am._currentBgm);
+        var bgs = __rmTrackPayload('bgs', am._currentBgs);
+        if (!bgm && !bgs) {
+          __rmDiagLog('audio: native fallback unavailable ' +
+            '(no current BGM/BGS) why=' + why, 'error');
+          return false;
+        }
+        __rmStopFallback('bgm', 'native takeover');
+        __rmStopFallback('bgs', 'native takeover');
+        __rmNativePending = true;
+        var sent = __rmNotifyNativeAudio({
+          type: 'native-fallback-start', why: why,
+          bgm: bgm, bgs: bgs,
+          encryptionKey: __rmEncryptionKey() });
+        __rmDiagLog('audio: native fallback requested (' +
+          why + ') bgm=' + (bgm && bgm.name) + ' bgs=' +
+          (bgs && bgs.name) + ' bridge=' +
+          (sent ? 'sent' : 'UNAVAILABLE'));
+        if (!sent) __rmNativePending = false;
+        return sent;
+      }
+      window.__rmStartNativeAudio = __rmStartNativeAudio;
+      // Native reports takeover result here. Only a
+      // confirmed native start counts as output; the old
+      // JS fallback sent audio-ok the moment it scheduled
+      // a buffer, before any peak check, which produced
+      // the contradictory log pair "confirmed output
+      // via=fallback-bgm" followed by the silent prompt
+      // (device v2.2).
+      window.__rmSetNativeAudioActive = function(on, detail) {
+        __rmNativePending = false;
+        __rmNativeActive = !!on;
+        __rmDiagLog('audio: native fallback ' +
+          (on ? 'ACTIVE' : 'inactive') + ' ' +
+          (detail || ''));
+        if (!on) {
+          __rmDiagLog('audio: native fallback failed; ' +
+            'JS fallback / reload prompt remain', 'error');
+        }
+      };
+      window.__rmSetNativeAudioEnabled = function(on) {
+        __rmNativeAudioEnabled = !!on;
+        __rmDiagLog('audio: native fallback setting -> ' +
+          (on ? 'auto' : 'off'));
+        if (!on && (__rmNativeActive || __rmNativePending)) {
+          __rmNativeActive = false;
+          __rmNativePending = false;
+          __rmNotifyNativeAudio({
+            type: 'native-stop', why: 'setting off' });
+        }
+      };
+      window.__rmNativeAudioState = function() {
+        return { active: __rmNativeActive,
+                 pending: __rmNativePending,
+                 enabled: __rmNativeAudioEnabled };
+      };
+      // While native owns BGM/BGS, periodically re-measure
+      // the engine master peak: two consecutive audible
+      // readings mean the WebAudio route revived (e.g.
+      // after a later background cycle) and native must
+      // stop to avoid double audio. One reading can be an
+      // SE transient, hence two.
+      var __rmNativeAudibleStreak = 0;
+      setInterval(function() {
+        if (!__rmNativeActive) {
+          __rmNativeAudibleStreak = 0;
+          return;
+        }
+        __rmSampleOutputPeak(function(peak) {
+          if (!__rmNativeActive) return;
+          if (peak !== null && peak >= 0.001) {
+            __rmNativeAudibleStreak++;
+            __rmDiagLog('audio: engine peak=' +
+              peak.toFixed(4) + ' while native active (' +
+              __rmNativeAudibleStreak + '/2)');
+            if (__rmNativeAudibleStreak >= 2) {
+              __rmNativeAudibleStreak = 0;
+              __rmNativeActive = false;
+              __rmNotifyNativeAudio({
+                type: 'native-stop',
+                why: 'engine audible again' });
+              __rmDiagLog('audio: engine audible again; ' +
+                'native fallback stopped');
+            }
+          } else {
+            __rmNativeAudibleStreak = 0;
+          }
+        }, null, 'native-watch');
+      }, 15000);
       // Keep fallback gain following game volume
       // changes (options menu) while it is in charge.
+      var __rmNativeVolumes = {};
       setInterval(function() {
         try {
           var am = window.AudioManager || {};
           ['bgm', 'bgs'].forEach(function(kind) {
-            var f = __rmFallback[kind];
-            if (!f) return;
             var cur = kind === 'bgs' ? am._currentBgs
                                      : am._currentBgm;
-            f.gain.gain.value = __rmFallbackVolume(
-              kind, cur || f);
+            var f = __rmFallback[kind];
+            if (f) {
+              f.gain.gain.value = __rmFallbackVolume(
+                kind, cur || f);
+            }
+            if (__rmNativeActive && cur && cur.name) {
+              var v = __rmFallbackVolume(kind, cur);
+              if (__rmNativeVolumes[kind] === undefined ||
+                  Math.abs(__rmNativeVolumes[kind] - v) >
+                    0.01) {
+                __rmNativeVolumes[kind] = v;
+                __rmNotifyNativeAudio({
+                  type: 'native-volume', kind: kind,
+                  volume: v });
+              }
+            }
           });
         } catch (e) {}
       }, 1000);
@@ -1503,10 +1688,22 @@ final class GameViewController: UIViewController,
           return;
         }
         var analyser;
+        var tapSink = null;
         try {
           analyser = ctx.createAnalyser();
           analyser.fftSize = 2048;
           master.connect(analyser);
+          // Pull the tap branch through a zero-gain node
+          // into destination. A branch ending at an
+          // analyser is not guaranteed to be rendered by
+          // every WebAudio implementation (rendering is
+          // pulled from destination), which would report
+          // peak=0 even for audible output and falsely
+          // escalate. Zero gain keeps it inaudible.
+          tapSink = ctx.createGain();
+          tapSink.gain.value = 0;
+          analyser.connect(tapSink);
+          tapSink.connect(ctx.destination);
         } catch (e) {
           __rmDiagLog('audio: analyser tap FAIL ' + e, 'warn');
           done(null);
@@ -1533,6 +1730,9 @@ final class GameViewController: UIViewController,
           if (++samples >= 12) {
             clearInterval(iv);
             try { master.disconnect(analyser); } catch (e) {}
+            try { analyser.disconnect(); } catch (e) {}
+            try { if (tapSink) tapSink.disconnect(); }
+            catch (e) {}
             __rmDiagLog('audio: output peak=' +
               peak.toFixed(4) + ' over 1.2s' +
               (label ? ' (' + label + ')' : ''));
@@ -1586,6 +1786,12 @@ final class GameViewController: UIViewController,
                     __rmStopFallback('bgs',
                       'engine audible again');
                   }
+                  if (__rmNativeActive) {
+                    __rmNativeActive = false;
+                    __rmNotifyNativeAudio({
+                      type: 'native-stop',
+                      why: 'engine audible again' });
+                  }
                   __rmDiagLog('audio: output signal present ' +
                     'at master gain (peak=' +
                     peak.toFixed(4) + ', pre-destination; ' +
@@ -1624,6 +1830,26 @@ final class GameViewController: UIViewController,
                   }, 800);
                   return;
                 }
+                if (stage !== 'fallback' && !__rmFallback.bgm &&
+                    !__rmNativeActive && !__rmNativePending &&
+                    __rmNativeAudioEnabled) {
+                  __rmDiagLog('audio: still silent after ' +
+                    'hard reset; starting native audio ' +
+                    'fallback (WebAudio route presumed ' +
+                    'dead)', 'error');
+                  try {
+                    if (typeof am.stopBgm === 'function') {
+                      am.stopBgm();
+                    }
+                  } catch (e) {}
+                  am._currentBgm = bgmCopy;
+                  if (__rmStartNativeAudio(
+                        'peak-zero-after-hard-reset')) {
+                    return;
+                  }
+                  // Native bridge unavailable: fall
+                  // through to the JS fallback below.
+                }
                 if (stage !== 'fallback' && !__rmFallback.bgm) {
                   __rmDiagLog('audio: still silent after ' +
                     'hard reset; starting fallback player',
@@ -1654,6 +1880,9 @@ final class GameViewController: UIViewController,
                             'audible (peak=' +
                             fpeak.toFixed(4) + '); if still ' +
                             'inaudible check system volume');
+                          __rmNotifyNativeAudio({
+                            type: 'audio-ok',
+                            via: 'fallback-peak-verified' });
                         }
                       }, __rmFallback.bgm.gain, 'fallback');
                     });
@@ -1701,6 +1930,21 @@ final class GameViewController: UIViewController,
                   !am[fn].__rmFallbackWrapped) {
                 var orig = am[fn];
                 var wrapped = function(track, pos) {
+                  if (__rmNativeActive &&
+                      !window.__rmFallbackStarting) {
+                    if (track && track.name) {
+                      __rmNotifyNativeAudio({
+                        type: 'native-track',
+                        track: __rmTrackPayload(kind, track),
+                        encryptionKey:
+                          __rmEncryptionKey() });
+                    } else {
+                      __rmNotifyNativeAudio({
+                        type: 'native-stop-track',
+                        kind: kind,
+                        why: 'engine ' + fn + ' empty' });
+                    }
+                  }
                   var f = __rmFallback[kind];
                   if (f && track && track.name &&
                       track.name !== f.name) {
@@ -1743,6 +1987,12 @@ final class GameViewController: UIViewController,
                   // and same-track restarts re-enter via
                   // playBgm. A stop while fallback plays
                   // is a real game stop: sync it.
+                  if (__rmNativeActive &&
+                      !window.__rmFallbackStarting) {
+                    __rmNotifyNativeAudio({
+                      type: 'native-stop-track',
+                      kind: kind, why: 'engine ' + fn });
+                  }
                   if (__rmFallback[kind] &&
                       !window.__rmFallbackStarting) {
                     __rmStopFallback(kind,
@@ -1753,6 +2003,42 @@ final class GameViewController: UIViewController,
                 wrappedStop.__rmWrapped = true;
                 wrappedStop.__rmFallbackWrapped = true;
                 am[fn] = wrappedStop;
+              }
+            });
+          // SE/ME one-shots ride the native player while
+          // it owns BGM/BGS: the dead WebAudio route
+          // silences them too. Engine still plays its own
+          // (silent) copy; if the route revives, the
+          // periodic peak watch stops native takeover.
+          [['playSe', 'se'], ['playMe', 'me']]
+            .forEach(function(pair) {
+              var fn = pair[0], kind = pair[1];
+              if (typeof am[fn] === 'function' &&
+                  !am[fn].__rmNativeWrapped) {
+                var origSe = am[fn];
+                var wrappedSe = function(track) {
+                  if (__rmNativeActive && track &&
+                      track.name) {
+                    var master = kind === 'me'
+                      ? am._meVolume : am._seVolume;
+                    var v = ((track.volume || 90) / 100) *
+                      (typeof master === 'number'
+                        ? master / 100 : 1);
+                    __rmNotifyNativeAudio({
+                      type: 'native-se', kind: kind,
+                      name: track.name,
+                      volume: Math.min(Math.max(v, 0), 1),
+                      pitch: track.pitch || 100,
+                      encryptionKey: __rmEncryptionKey() });
+                  }
+                  return origSe.apply(this, arguments);
+                };
+                wrappedSe.__rmWrapped = true;
+                wrappedSe.__rmNativeWrapped = true;
+                if (origSe.__rmEmptyNameGuarded) {
+                  wrappedSe.__rmEmptyNameGuarded = true;
+                }
+                am[fn] = wrappedSe;
               }
             });
         } catch (e) {}
@@ -1967,6 +2253,16 @@ final class GameViewController: UIViewController,
             ? (Date.now() - __rmRecoveryStartedAt) : 0) +
           ' needsReplay=' + __rmAudioNeedsReplay);
         var manual = String(reason).indexOf('manual') === 0;
+        if (__rmNativeActive && !manual) {
+          __rmDiagLog('audio: native fallback active; ' +
+            'foreground signal only resumes native (' +
+            reason + ')');
+          __rmNotifyNativeAudio({
+            type: 'native-resume', why: reason });
+          __rmAudioNeedsReplay = false;
+          return 'ack' + (seq ? ' #' + seq : '') + ' ' +
+            reason + ' native-active';
+        }
         if (manual && seq &&
             seq === __rmLastManualSeq) {
           // Native sends nudge 1 + nudge 2 with the
@@ -2000,6 +2296,25 @@ final class GameViewController: UIViewController,
             var amNow = window.AudioManager;
             var bgmName = (amNow && amNow._currentBgm &&
               amNow._currentBgm.name) || '?';
+            // v2.3: before prompting a reload, try the
+            // native player -- the user's second press is
+            // proof the JS route is inaudible, which is
+            // exactly the native takeover condition. Only
+            // if native is already active (and still
+            // inaudible to the user) or disabled does the
+            // reload prompt remain.
+            if (__rmNativeAudioEnabled &&
+                !__rmNativeActive && !__rmNativePending) {
+              __rmDiagLog('audio: manual recovery again ' +
+                'within ' +
+                Math.round(sinceManual / 1000) +
+                's; starting native audio fallback ' +
+                'instead of reload prompt', 'error');
+              if (__rmStartNativeAudio('manual-second')) {
+                return 'ack' + (seq ? ' #' + seq : '') +
+                  ' ' + reason + ' escalated-native';
+              }
+            }
             __rmDiagLog('audio: manual recovery again ' +
               'within ' + Math.round(sinceManual / 1000) +
               's; previous recovery inaudible, ' +
@@ -2109,6 +2424,7 @@ final class GameViewController: UIViewController,
         __rmDiagLog('audio: context running (statechange) ' +
           'needsReplay=' + __rmAudioNeedsReplay +
           ' active=' + __rmRecoveryActive);
+        if (__rmNativeActive) return;
         if (!__rmAudioNeedsReplay) return;
         if (document.visibilityState === 'hidden') return;
         if (__rmRecoveryActive &&
@@ -3537,6 +3853,8 @@ final class GameViewController: UIViewController,
                 (root.deletingLastPathComponent().lastPathComponent +
                  "|" + root.lastPathComponent))
         schemeHandler.rootURL = root
+        nativeAudio.stopAll(why: "game start/switch")
+        nativeAudio.rootURL = root
         schemeHandler.disableCheatMenu = disableCheatMenuEnabled
         currentGameRoot = root
         isGameRunning = true
@@ -4262,6 +4580,31 @@ final class GameViewController: UIViewController,
             self?.scheduleAudioRecovery(reason: "manual-menu")
         })
         alert.addAction(UIAlertAction(
+            title: (nativeAudio.isActive ? "✓ " : "　") +
+                "原生音频兜底",
+            style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            if self.nativeAudio.isActive {
+                self.nativeAudio.stopAll(
+                    why: "manual menu off")
+                self.webView.evaluateJavaScript(
+                    "window.__rmSetNativeAudioActive && " +
+                    "window.__rmSetNativeAudioActive(" +
+                    "false, 'manual menu off');",
+                    completionHandler: nil)
+            } else {
+                self.webView.evaluateJavaScript(
+                    "window.__rmStartNativeAudio ? " +
+                    "window.__rmStartNativeAudio(" +
+                    "'manual-menu') : 'missing';"
+                ) { [weak self] result, _ in
+                    self?.recordNativeDiagnostic(
+                        "manual native audio start result=" +
+                        "\(String(describing: result))")
+                }
+            }
+        })
+        alert.addAction(UIAlertAction(
             title: "重载游戏…", style: .default) {
             [weak self] _ in self?.confirmReloadGame()
         })
@@ -4547,6 +4890,7 @@ final class GameViewController: UIViewController,
     }
 
     func scheduleAudioRecovery(reason: String) {
+        nativeAudio.resumeForForeground()
         // A foreground signal ends the background cycle for
         // the standard-pause strategy; the next resign must
         // suspend again.
@@ -4619,7 +4963,9 @@ final class GameViewController: UIViewController,
                                 ?? UserDefaults.standard.integer(
                                     forKey: "lastImageFileCount"),
                             previousTermination:
-                                self.previousTerminationReason)
+                                self.previousTerminationReason,
+                            nativeAudioEnabled:
+                                self.nativeAudioFallbackEnabled)
                         self.webView.evaluateJavaScript(
                             bootstrap + "\n" + js
                         ) { [weak self] result2, error2 in
@@ -4649,6 +4995,7 @@ final class GameViewController: UIViewController,
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         recordNativeDiagnostic("didReceiveMemoryWarning")
+        nativeAudio.handleMemoryWarning()
         UserDefaults.standard.set(Date().timeIntervalSince1970,
                                   forKey: "lastMemoryWarningAt")
         webView?.evaluateJavaScript(
@@ -4694,6 +5041,11 @@ final class GameViewController: UIViewController,
     private var backgroundAudioHandled = false
 
     private func handleBackgroundAudio(reason: String) {
+        // Native takeover pauses with the game and resumes
+        // on foreground; it does not need the WebAudio
+        // suspend/keep-alive dance, but that still runs so
+        // the engine side stays clean if native stops.
+        nativeAudio.pauseForBackground()
         if audioBackgroundStrategy == 1 {
             startBackgroundKeepAlive(reason: reason)
             return
@@ -4820,6 +5172,98 @@ final class GameViewController: UIViewController,
                         "audio JS confirmed output via=\(via); " +
                         "stopping keep-alive")
                     stopBackgroundKeepAliveIfNeeded()
+                case "native-fallback-start":
+                    let why = payload["why"] as? String ?? "?"
+                    recordNativeDiagnostic(
+                        "audio native fallback start " +
+                        "requested why=\(why) bgm=\(bgm)")
+                    nativeAudio.rootURL =
+                        schemeHandler.rootURL ?? currentGameRoot
+                    nativeAudio.start(
+                        bgm: payload["bgm"] as? [String: Any],
+                        bgs: payload["bgs"] as? [String: Any],
+                        encryptionKey:
+                            payload["encryptionKey"] as? String
+                    ) { [weak self] ok, detail in
+                        DispatchQueue.main.async {
+                            guard let self = self else {
+                                return
+                            }
+                            if ok {
+                                self.stopBackgroundKeepAliveIfNeeded()
+                            }
+                            let safeDetail = detail
+                                .replacingOccurrences(
+                                    of: "'", with: "")
+                            self.webView.evaluateJavaScript(
+                                "window.__rmSetNativeAudioActive" +
+                                " && window." +
+                                "__rmSetNativeAudioActive(" +
+                                "\(ok ? "true" : "false"), " +
+                                "'\(safeDetail)');",
+                                completionHandler: nil)
+                        }
+                    }
+                case "native-track":
+                    if let track = payload["track"]
+                        as? [String: Any],
+                       let kind = track["kind"] as? String,
+                       let name = track["name"] as? String {
+                        nativeAudio.syncTrack(
+                            kind: kind, name: name,
+                            volume: (track["volume"]
+                                as? NSNumber)?.doubleValue
+                                ?? 0.9,
+                            encryptionKey:
+                                payload["encryptionKey"]
+                                as? String)
+                    }
+                case "native-stop-track":
+                    let kind = payload["kind"] as? String
+                        ?? "bgm"
+                    let why = payload["why"] as? String ?? "?"
+                    nativeAudio.stopTrackSync(kind: kind,
+                                              why: why)
+                    // If that was the last track the player
+                    // deactivates itself; mirror in JS so
+                    // sync hooks stop firing.
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.5) { [weak self] in
+                        guard let self = self,
+                              !self.nativeAudio.isActive
+                        else { return }
+                        self.webView.evaluateJavaScript(
+                            "window.__rmSetNativeAudioActive" +
+                            " && window." +
+                            "__rmSetNativeAudioActive(" +
+                            "false, 'no tracks left');",
+                            completionHandler: nil)
+                    }
+                case "native-volume":
+                    let kind = payload["kind"] as? String
+                        ?? "bgm"
+                    nativeAudio.setVolume(
+                        kind: kind,
+                        volume: (payload["volume"]
+                            as? NSNumber)?.doubleValue ?? 0.9)
+                case "native-se":
+                    let kind = payload["kind"] as? String
+                        ?? "se"
+                    let name = payload["name"] as? String ?? ""
+                    nativeAudio.playOneShot(
+                        kind: kind, name: name,
+                        volume: (payload["volume"]
+                            as? NSNumber)?.doubleValue ?? 0.9,
+                        encryptionKey:
+                            payload["encryptionKey"] as? String)
+                case "native-resume":
+                    nativeAudio.resumeForForeground()
+                case "native-stop":
+                    let why = payload["why"] as? String ?? "?"
+                    recordNativeDiagnostic(
+                        "audio native fallback stop " +
+                        "requested why=\(why)")
+                    nativeAudio.stopAll(why: why)
                 case "silent-reload-prompt":
                     recordNativeDiagnostic(
                         "audio silent after hard reset + " +
@@ -4875,7 +5319,9 @@ final class GameViewController: UIViewController,
             "诊断=\(diagEnabled ? "开" : "关") " +
             "虚拟按键=\(virtualKeysEnabled ? "开" : "关") " +
             "防息屏=\(keepAwakeEnabled ? "开" : "关") " +
-            "声音策略=\(audioBackgroundStrategyName)\n" +
+            "声音策略=\(audioBackgroundStrategyName) " +
+            "原生兜底=\(nativeAudioFallbackEnabled ? "自动" : "关")" +
+            "（\(nativeAudio.statusSummary)）\n" +
             "内存快照：\(memorySummaryText())" +
             (jsMemory.isEmpty ? "" : " JS: \(jsMemory)") +
             "（壳=壳进程 footprint，缓存为 JS 估算，" +
@@ -5201,6 +5647,7 @@ final class GameViewController: UIViewController,
             "webViewWebContentProcessDidTerminate " +
             "count=\(webContentTerminationCount) (suspected memory)")
         saveStore?.flush()
+        nativeAudio.stopAll(why: "webcontent terminated")
         refreshUserScripts()
         // Native overlays survive the reload by design;
         // re-assert visibility/front order anyway.

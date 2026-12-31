@@ -283,7 +283,7 @@ def main():
     swift_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "..", "RMPlayer", "GameViewController.swift")
     swift = open(swift_path, encoding="utf-8").read()
-    m = re.search(r'func bootstrapJS\(fps: Bool,\s*resolutionMode: Int,\s*displayScaleMode: Int,\s*diag: Bool,.*?previousTermination: String\) -> String \{.*?#\"\"\"(.*?)\"\"\"#',
+    m = re.search(r'func bootstrapJS\(fps: Bool,\s*resolutionMode: Int,\s*displayScaleMode: Int,\s*diag: Bool,.*?previousTermination: String,.*?nativeAudioEnabled: Bool = true\) -> String \{.*?#\"\"\"(.*?)\"\"\"#',
                   swift, re.S)
     check("bootstrapJS template found", m is not None)
     check("fps/resolution persisted keys + legacy migration",
@@ -307,9 +307,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 2.2 build 29 (both configs)",
-          pbx.count("MARKETING_VERSION = 2.2;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 29;") == 2)
+    check("version 2.3 build 30 (both configs)",
+          pbx.count("MARKETING_VERSION = 2.3;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 30;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -599,6 +599,36 @@ def main():
           and "ButtonLayoutEditorViewController" in home_swift
           and "KeyboardPickerViewController" in home_swift
           and "编辑布局（拖动 / 添加按钮）" in home_swift)
+    native_swift = open(os.path.join(
+        os.path.dirname(swift_path),
+        "NativeAudioPlayer.swift"), encoding="utf-8").read()
+    check("v2.3 native audio fallback player + stb shim",
+          "NativeAudioFallbackPlayer" in native_swift
+          and "AVAudioEngine" in native_swift
+          and "rm_vorbis_open" in native_swift
+          and "decryptMVEncrypted" in native_swift
+          and "loopPoints" in native_swift
+          and "scheduleChunk" in native_swift
+          and "NativeAudioPlayer.swift in Sources" in pbx
+          and "RMVorbisDecode.c in Sources" in pbx
+          and "SWIFT_OBJC_BRIDGING_HEADER" in pbx
+          and "MARKETING_VERSION = 2.3" in pbx
+          and "CURRENT_PROJECT_VERSION = 30" in pbx)
+    check("v2.3 native trigger/sync/setting/menu",
+          "native-fallback-start" in swift
+          and "__rmStartNativeAudio" in swift
+          and "peak-zero-after-hard-reset" in swift
+          and "manual-second" in swift
+          and "native-track" in swift
+          and "native-se" in swift
+          and "nativeAudioFallbackEnabled" in swift
+          and "原生音频兜底" in swift
+          and "原生音频兜底" in home_swift
+          and "[2, 4, 2, 7, 1, 2]" in home_swift)
+    check("v2.3 analyser zero-gain pull + no premature audio-ok",
+          "tapSink.gain.value = 0" in swift
+          and "fallback-peak-verified" in swift
+          and "via: 'fallback-' + kind" not in swift)
     check("rename RM Player, bundle id unchanged",
           "<string>RM Player</string>" in info_plist
           and "RM Player v" in swift
@@ -616,7 +646,9 @@ function run(fps, lowRes, withGraphics) {
     .replace('\\#(diag ? "true" : "false")', 'false')
     .replace('\\#(physicalMemoryMB)', '6144')
     .replace('\\#(imageFileCount)', '58000')
-    .replace('\\#(previousTermination)', 'webcontent-killed');
+    .replace('\\#(previousTermination)', 'webcontent-killed')
+    .replace('\\#(nativeAudioEnabled ? "true" : "false")',
+             'true');
   const listeners = {}, intervals = [];
   let rafCb = null, now = 0;
   const body = { children: [], appendChild(el) { el.parentNode = this; this.children.push(el); },
@@ -976,6 +1008,53 @@ Promise.resolve(rOn.fallbackPromise)
     check("fallback extension order ogg first, encrypted last",
           ["ogg", "m4a", "mp3", "wav", "rpgmvo",
            "rpgmvm", "ogg_", "m4a_"][0] == "ogg")
+    # --- v2.3 native mirrors: MV decrypt, volume, loop ---
+    def decrypt_mv(data, key_hex):
+        if len(data) <= 16 or len(key_hex) < 32:
+            return None
+        try:
+            key = bytes.fromhex(key_hex[:32])
+        except ValueError:
+            return None
+        out = bytearray(data[16:])
+        for i in range(min(16, len(out))):
+            out[i] ^= key[i]
+        return bytes(out)
+    _plain = b"OggS" + bytes(range(60))
+    _key = "0123456789abcdeffedcba9876543210"
+    _kb = bytes.fromhex(_key)
+    _enc = b"RPGMV\x00\x00\x00\x00\x03\x01\x00\x00\x00\x00\x00" + bytes(
+        _plain[i] ^ _kb[i] for i in range(16)) + _plain[16:]
+    check("mv decrypt: header strip + first16 XOR roundtrip",
+          decrypt_mv(_enc, _key) == _plain
+          and decrypt_mv(b"short", _key) is None
+          and decrypt_mv(_enc, "zz" * 16) is None
+          and decrypt_mv(_enc, "abcd") is None)
+    def clamped_volume(v):
+        return 0.0 if v != v else min(max(v, 0.0), 1.0)
+    check("native volume clamp",
+          clamped_volume(0.68) == 0.68
+          and clamped_volume(1.5) == 1.0
+          and clamped_volume(-0.2) == 0.0
+          and clamped_volume(float("nan")) == 0.0)
+    def loop_points(data):
+        text = data[:262144].decode("latin1")
+        def val(key):
+            i = text.find(key + "=")
+            if i < 0:
+                return 0
+            digits = ""
+            for ch in text[i + len(key) + 1:]:
+                if ch.isdigit():
+                    digits += ch
+                else:
+                    break
+            return int(digits) if digits else 0
+        return val("LOOPSTART"), val("LOOPLENGTH")
+    check("loop points parse",
+          loop_points(b"OggS....LOOPSTART=12345\x03"
+                      b"LOOPLENGTH=67890\x03") == (12345, 67890)
+          and loop_points(b"OggS no comments") == (0, 0))
 
     # --- Vorbis decodeAudioData polyfill under node, real ogg ---
     vorbis_swift = open(os.path.join(
@@ -1140,7 +1219,8 @@ const bootstrap = fs.readFileSync(process.argv[3], 'utf8')
   .replace('\\#(diag ? "true" : "false")', 'true')
   .replace('\\#(physicalMemoryMB)', '6144')
   .replace('\\#(imageFileCount)', '58000')
-  .replace('\\#(previousTermination)', 'webcontent-killed');
+  .replace('\\#(previousTermination)', 'webcontent-killed')
+  .replace('\\#(nativeAudioEnabled ? "true" : "false")', 'true');
 global.window = globalThis;
 const winListeners = {}, docListeners = {};
 global.addEventListener = (t, f) => { (winListeners[t] = winListeners[t] || []).push(f); };
@@ -2515,7 +2595,9 @@ setTimeout(() => {
                         .replace('\\#(diag ? "true" : "false")', 'false')
                         .replace('\\#(physicalMemoryMB)', '6144')
                         .replace('\\#(imageFileCount)', '58000')
-                        .replace('\\#(previousTermination)', 'unknown'))
+                        .replace('\\#(previousTermination)', 'unknown')
+                        .replace('\\#(nativeAudioEnabled ? "true" : "false")',
+                                 'true'))
         with _tf.TemporaryDirectory() as td:
             jf = os.path.join(td, seg_name + ".js")
             open(jf, "w", encoding="utf-8").write(body)

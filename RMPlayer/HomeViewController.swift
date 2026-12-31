@@ -919,7 +919,7 @@ private final class SettingsViewController: UITableViewController {
     override func tableView(
         _ tableView: UITableView,
         numberOfRowsInSection section: Int) -> Int {
-        [2, 4, 2, 6, 1, 2][section]
+        [2, 4, 2, 7, 1, 2][section]
     }
 
     override func tableView(
@@ -1014,6 +1014,14 @@ private final class SettingsViewController: UITableViewController {
                 detail: host.audioBackgroundStrategyName,
                 symbol: "speaker.wave.2",
                 accessory: .disclosureIndicator)
+        case (3, 6):
+            return switchCell(
+                tableView, title: "原生音频兜底",
+                symbol: "speaker.wave.3",
+                isOn: host.nativeAudioFallbackEnabled) {
+                [weak self] on in
+                self?.host?.nativeAudioFallbackEnabled = on
+            }
         case (4, 0):
             return makeCell(tableView, title: "清除存档数据…",
                             symbol: "trash",
