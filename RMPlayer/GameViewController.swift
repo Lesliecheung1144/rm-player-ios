@@ -13,10 +13,7 @@ final class GameViewController: UIViewController,
     private var webView: WKWebView!
     private var menuButton: UIButton!
     private var virtualKeysView: VirtualKeysView!
-    private var importView: UIView!
-    private var statusLabel: UILabel!
-    private var activity: UIActivityIndicatorView!
-    private var lastCandidate: GameCandidate?
+    var lastCandidate: GameCandidate?
     private var lastPickedFolder: URL?
     private var saveStore: SaveStore?
     private var previousTerminationReason = "unknown"
@@ -51,18 +48,27 @@ final class GameViewController: UIViewController,
     private var statsLabel: UILabel!
     private var diagTextView: UITextView!
     private var statsTimer: Timer?
-    private var isGameRunning = false
+    var isGameRunning = false
+    /// v1.26 home UI (读取 / 设置 tabs) shown at launch and
+    /// from the in-game menu; the game page stays alive
+    /// underneath so returning home never loses progress.
+    private var homeController: HomeViewController!
+    var homeVisible = true
+    /// Root of the currently selected game (restored at
+    /// launch or picked), even before it is started.
+    var currentGameRoot: URL?
+    var pageLoaded = false
     private var lastJSFps: Int?
     private var lastJSFpsAt: Date?
     private var lastJSCacheMB: Double?
     private var lastJSCanvasMB: Double?
 
-    private var virtualKeysEnabled: Bool {
+    var virtualKeysEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "virtualKeysEnabled") }
         set { UserDefaults.standard.set(newValue, forKey: "virtualKeysEnabled") }
     }
 
-    private var fpsEnabled: Bool {
+    var fpsEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "fpsEnabled") }
         set { UserDefaults.standard.set(newValue, forKey: "fpsEnabled") }
     }
@@ -74,7 +80,7 @@ final class GameViewController: UIViewController,
     /// true -> low, false/absent -> original. The legacy
     /// key is kept in sync so a downgrade to <=1.24 still
     /// honours low/ultra as plain low-res.
-    private var resolutionMode: Int {
+    var resolutionMode: Int {
         get {
             let defaults = UserDefaults.standard
             if let stored = defaults.object(
@@ -97,7 +103,7 @@ final class GameViewController: UIViewController,
 
     private var lowResEnabled: Bool { resolutionMode > 0 }
 
-    private var resolutionModeName: String {
+    var resolutionModeName: String {
         switch resolutionMode {
         case 1: return "低清 960×540"
         case 2: return "超低清 640×360"
@@ -108,7 +114,7 @@ final class GameViewController: UIViewController,
     /// Keep the screen awake while a game runs (v1.25).
     /// Default ON: a long CG/dialogue with no touches used
     /// to dim/lock the phone mid-scene.
-    private var keepAwakeEnabled: Bool {
+    var keepAwakeEnabled: Bool {
         get {
             UserDefaults.standard.object(
                 forKey: "keepAwakeEnabled") as? Bool ?? true
@@ -119,14 +125,14 @@ final class GameViewController: UIViewController,
         }
     }
 
-    private var diagEnabled: Bool {
+    var diagEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "diagEnabled") }
         set { UserDefaults.standard.set(newValue, forKey: "diagEnabled") }
     }
 
     /// Strip porter-added cheat menus (cheat/zzz_ scripts) at serve
     /// time. Default ON; can be turned off to compare behaviour.
-    private var disableCheatMenuEnabled: Bool {
+    var disableCheatMenuEnabled: Bool {
         get {
             UserDefaults.standard.object(forKey: "disableCheatMenuEnabled")
                 as? Bool ?? true
@@ -137,10 +143,42 @@ final class GameViewController: UIViewController,
         }
     }
 
-    override var prefersStatusBarHidden: Bool { true }
-    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    /// Display scaling (v1.26): 0 = 适配 (aspect-fit,
+    /// default), 1 = 铺满 (aspect-fill/crop), 2 = 拉伸
+    /// (stretch), 3 = 原始 (engine's own scaling, which
+    /// left some MZ games as a small centred block).
+    var displayScaleMode: Int {
+        get {
+            let stored = UserDefaults.standard.object(
+                forKey: "displayScaleMode") as? Int ?? 0
+            return min(max(stored, 0), 3)
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 0), 3),
+                                      forKey: "displayScaleMode")
+        }
+    }
+
+    var displayScaleModeName: String {
+        ["适配", "铺满", "拉伸", "原始"][displayScaleMode]
+    }
+
+    var appVersionText: String {
+        let version = Bundle.main.infoDictionary?[
+            "CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?[
+            "CFBundleVersion"] as? String ?? "?"
+        return "RM Player v\(version) (\(build))"
+    }
+
+    override var prefersStatusBarHidden: Bool { !homeVisible }
+    override var prefersHomeIndicatorAutoHidden: Bool {
+        !homeVisible
+    }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        .landscape
+        // Home UI works in portrait and landscape (Apple
+        // native lists); the game itself stays landscape.
+        homeVisible ? .allButUpsideDown : .landscape
     }
 
     override func viewDidLoad() {
@@ -184,20 +222,23 @@ final class GameViewController: UIViewController,
                 self?.scheduleAudioRecovery(reason: reason)
             }
         }
-        buildImportView()
         buildMenuButton()
         buildVirtualKeys()
         buildNativeOverlays()
+        buildHome()
         applyKeepAwake()
 
+        // v1.26: launch lands on the home UI （读取 / 设置）.
+        // A restored game is one tap away on the 读取 tab
+        // instead of auto-starting.
         if let root = GameStore.shared.restoreGameRoot(),
            FileManager.default.fileExists(
                atPath: root.appendingPathComponent("index.html").path) {
             refreshRestoredDiagnostics(root: root)
-            startGame(root: root)
-        } else {
-            showImport(message: nil)
+            currentGameRoot = root
         }
+        showHome()
+        homeController.refresh()
     }
 
     // MARK: - Web view
@@ -300,6 +341,7 @@ final class GameViewController: UIViewController,
                               source: Self.bootstrapJS(
                               fps: fpsEnabled,
                               resolutionMode: resolutionMode,
+                              displayScaleMode: displayScaleMode,
                               diag: diagEnabled,
                               physicalMemoryMB: Int(
                                   ProcessInfo.processInfo.physicalMemory
@@ -325,8 +367,10 @@ final class GameViewController: UIViewController,
     /// Injected before game scripts run: low-res DPR clamp, viewport/
     /// scroll locks, audio unlock on first touch, MZ/MV focus patch,
     /// virtual-key bridge, FPS overlay.
-    private static func bootstrapJS(fps: Bool,
-                                    resolutionMode: Int, diag: Bool,
+    static func bootstrapJS(fps: Bool,
+                                    resolutionMode: Int,
+                                    displayScaleMode: Int,
+                                    diag: Bool,
                                     physicalMemoryMB: Int,
                                     imageFileCount: Int,
                                     previousTermination: String) -> String {
@@ -352,6 +396,7 @@ final class GameViewController: UIViewController,
       var __rmLowRes = __rmResolutionMode > 0;
       var __rmUltraLowRes = __rmResolutionMode >= 2;
       var __rmDiagDefault = \#(diag ? "true" : "false");
+      var __rmDisplayScaleMode = \#(displayScaleMode);
       var __rmPhysicalMemoryMB = \#(physicalMemoryMB);
       var __rmImageFileCount = \#(imageFileCount);
       var __rmPreviousTermination = "\#(previousTermination)";
@@ -749,6 +794,203 @@ final class GameViewController: UIViewController,
           '-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none;}';
         (document.head || document.documentElement).appendChild(style);
       } catch (e) {}
+      // Display scaling (v1.26). Device screenshot
+      // 2026-12-31: an MZ game rendered as a small centred
+      // block with large black borders on every side --
+      // the engine/plugin realScale never filled the
+      // screen. Modes: 0 fit (aspect, max size, default),
+      // 1 fill (aspect, crop), 2 stretch, 3 original
+      // (engine scaling untouched). Only the canvas CSS
+      // box changes; logical size, backing store and
+      // Bitmap dimensions are untouched.
+      function __rmDisplayScaleCalc(mode, vw, vh, gw, gh) {
+        if (!vw || !vh || !gw || !gh) return null;
+        if (mode === 3) return null;
+        if (mode === 2) {
+          return { w: vw, h: vh, scaleX: vw / gw,
+                   scaleY: vh / gh };
+        }
+        var sc = (mode === 1)
+          ? Math.max(vw / gw, vh / gh)
+          : Math.min(vw / gw, vh / gh);
+        return { w: Math.round(gw * sc),
+                 h: Math.round(gh * sc),
+                 scaleX: sc, scaleY: sc };
+      }
+      window.__rmDisplayScaleCalc = __rmDisplayScaleCalc;
+      var __rmDisplayModeNames = ['fit', 'fill', 'stretch',
+                                  'original'];
+      var __rmDisplayLogSig = '';
+      var __rmOrigPageToCanvas = null;
+      function __rmGameCanvas() {
+        try {
+          return (window.Graphics && Graphics._canvas) ||
+            document.querySelector('canvas');
+        } catch (e) { return null; }
+      }
+      // Touch mapping must follow the CSS box we set.
+      // MZ already converts via getBoundingClientRect,
+      // but MV divides by Graphics._realScale, which no
+      // longer matches the displayed size once we resize
+      // the CSS box -- taps would land offset. Patch both
+      // to the rect-ratio formula while scaling is active
+      // (identical to the engine result when unscaled);
+      // restore the originals in original mode.
+      function __rmPatchPageToCanvas() {
+        try {
+          var g = window.Graphics;
+          if (!g || typeof g.pageToCanvasX !== 'function') {
+            return;
+          }
+          if (g.pageToCanvasX.__rmRectPatched) return;
+          if (!__rmOrigPageToCanvas) {
+            __rmOrigPageToCanvas = { x: g.pageToCanvasX,
+                                     y: g.pageToCanvasY };
+          }
+          var px = function(x) {
+            var c = __rmGameCanvas();
+            if (!c) return x;
+            var r = c.getBoundingClientRect();
+            if (!r.width) return x;
+            return Math.round((x - r.left) *
+              ((g.width || r.width) / r.width));
+          };
+          var py = function(y) {
+            var c = __rmGameCanvas();
+            if (!c) return y;
+            var r = c.getBoundingClientRect();
+            if (!r.height) return y;
+            return Math.round((y - r.top) *
+              ((g.height || r.height) / r.height));
+          };
+          px.__rmRectPatched = true;
+          py.__rmRectPatched = true;
+          g.pageToCanvasX = px;
+          g.pageToCanvasY = py;
+        } catch (e) {}
+      }
+      function __rmRestorePageToCanvas() {
+        try {
+          var g = window.Graphics;
+          if (g && __rmOrigPageToCanvas) {
+            g.pageToCanvasX = __rmOrigPageToCanvas.x;
+            g.pageToCanvasY = __rmOrigPageToCanvas.y;
+          }
+        } catch (e) {}
+      }
+      function __rmApplyDisplayScale(reason) {
+        try {
+          var canvas = __rmGameCanvas();
+          if (!canvas) return 'no-canvas';
+          var g = window.Graphics || {};
+          var gw = g.width || g._width || canvas.width;
+          var gh = g.height || g._height || canvas.height;
+          var vw = window.innerWidth, vh = window.innerHeight;
+          var mode = __rmDisplayScaleMode;
+          var st = canvas.style;
+          if (mode === 3) {
+            ['width', 'height', 'position', 'left', 'top',
+             'transform', 'margin', 'max-width',
+             'max-height'].forEach(function(prop) {
+              st.removeProperty(prop);
+            });
+            __rmRestorePageToCanvas();
+            var sig3 = 'original ' + vw + 'x' + vh + ' ' +
+              gw + 'x' + gh;
+            if (sig3 !== __rmDisplayLogSig) {
+              __rmDisplayLogSig = sig3;
+              __rmDiagLog('display: mode=original window=' +
+                vw + 'x' + vh + ' dpr=' +
+                window.devicePixelRatio + ' logical=' +
+                gw + 'x' + gh + ' backing=' + canvas.width +
+                'x' + canvas.height + ' reason=' + reason);
+            }
+            return 'original';
+          }
+          var calc = __rmDisplayScaleCalc(mode, vw, vh,
+                                          gw, gh);
+          if (!calc) return 'no-calc';
+          st.setProperty('width', calc.w + 'px',
+                         'important');
+          st.setProperty('height', calc.h + 'px',
+                         'important');
+          st.setProperty('position', 'fixed', 'important');
+          st.setProperty('left', '50%', 'important');
+          st.setProperty('top', '50%', 'important');
+          st.setProperty('transform',
+                         'translate(-50%, -50%)',
+                         'important');
+          st.setProperty('margin', '0', 'important');
+          st.setProperty('max-width', 'none', 'important');
+          st.setProperty('max-height', 'none', 'important');
+          __rmPatchPageToCanvas();
+          var sig = mode + ' ' + vw + 'x' + vh + ' ' +
+            gw + 'x' + gh + ' ' + calc.w + 'x' + calc.h +
+            ' ' + canvas.width + 'x' + canvas.height;
+          if (sig !== __rmDisplayLogSig) {
+            __rmDisplayLogSig = sig;
+            __rmDiagLog('display: mode=' +
+              __rmDisplayModeNames[mode] + ' window=' + vw +
+              'x' + vh + ' dpr=' + window.devicePixelRatio +
+              ' logical=' + gw + 'x' + gh + ' backing=' +
+              canvas.width + 'x' + canvas.height + ' css=' +
+              calc.w + 'x' + calc.h + ' scale=' +
+              calc.scaleX.toFixed(3) + 'x' +
+              calc.scaleY.toFixed(3) + ' reason=' + reason);
+          }
+          return 'applied ' + calc.w + 'x' + calc.h;
+        } catch (e) {
+          __rmDiagLog('display scale FAIL ' + e, 'warn');
+          return 'FAIL ' + e;
+        }
+      }
+      window.__rmApplyDisplayScale = __rmApplyDisplayScale;
+      window.__rmSetDisplayScaleMode = function(mode) {
+        __rmDisplayScaleMode = mode;
+        __rmDisplayLogSig = '';
+        var r = __rmApplyDisplayScale('set-mode');
+        __rmDiagLog('display scale mode -> ' +
+          __rmDisplayModeNames[mode] + ' (' + r + ')');
+        return r;
+      };
+      // Keeper: the engine rewrites canvas style on
+      // resize/scene changes (_updateRealScale), which
+      // would silently undo our CSS box. Re-assert when
+      // the displayed rect drifts from the computed one.
+      setInterval(function() {
+        try {
+          if (__rmDisplayScaleMode === 3) return;
+          var c = __rmGameCanvas();
+          if (!c) return;
+          var g = window.Graphics || {};
+          var calc = __rmDisplayScaleCalc(
+            __rmDisplayScaleMode, window.innerWidth,
+            window.innerHeight, g.width || c.width,
+            g.height || c.height);
+          if (!calc) return;
+          var r = c.getBoundingClientRect();
+          if (Math.abs(r.width - calc.w) > 2 ||
+              Math.abs(r.height - calc.h) > 2) {
+            __rmApplyDisplayScale('keeper');
+          }
+        } catch (e) {}
+      }, 1000);
+      window.addEventListener('resize', function() {
+        setTimeout(function() {
+          __rmApplyDisplayScale('resize');
+        }, 60);
+      });
+      window.addEventListener('orientationchange',
+        function() {
+          setTimeout(function() {
+            __rmApplyDisplayScale('orientation');
+          }, 120);
+        });
+      document.addEventListener('DOMContentLoaded',
+        function() { __rmApplyDisplayScale('dom-ready'); });
+      window.addEventListener('load', function() {
+        __rmApplyDisplayScale('load');
+      });
       document.addEventListener('touchmove', function(e) { e.preventDefault(); },
                                 { passive: false });
       document.addEventListener('gesturestart', function(e) { e.preventDefault(); });
@@ -811,6 +1053,7 @@ final class GameViewController: UIViewController,
       // native prompts a reload (back to title, saves kept)
       // instead of silently looping recovery forever.
       var __rmHardResetTried = false;
+      var __rmLastManualRecoveryAt = 0;
       function __rmNotifyNativeAudio(payload) {
         try {
           if (window.webkit && window.webkit.messageHandlers &&
@@ -954,11 +1197,31 @@ final class GameViewController: UIViewController,
         __rmFallbackBgm = null;
       }
       window.__rmStartFallbackBgm = function(bgm) {
-        var ctx = __rmCollectContexts()[0];
+        // v1.26: play through a FRESH AudioContext, not
+        // the engine's. Device evidence: the engine
+        // context can report running with signal at its
+        // master gain while its destination route is dead
+        // (inaudible). A context created after the
+        // foreground hand-back gets a new destination
+        // route; the decode hook lives on the prototype,
+        // so ogg decoding works here too.
+        var ctx = null;
+        try {
+          var Ctor = window.AudioContext ||
+            window.webkitAudioContext;
+          if (Ctor) ctx = new Ctor();
+        } catch (e) {
+          __rmDiagLog('audio: fallback fresh context FAIL ' +
+            e + ', reusing engine context', 'warn');
+        }
+        if (!ctx) ctx = __rmCollectContexts()[0];
         if (!ctx || !bgm || !bgm.name) {
           __rmDiagLog('audio: fallback BGM unavailable ' +
             '(no ctx/name)', 'error');
           return Promise.resolve(false);
+        }
+        if (ctx.state !== 'running' && ctx.resume) {
+          ctx.resume();
         }
         var url = 'audio/bgm/' + encodeURIComponent(bgm.name) +
           '.m4a';
@@ -979,9 +1242,12 @@ final class GameViewController: UIViewController,
           gain.connect(ctx.destination);
           src.start(0);
           __rmFallbackBgm = { source: src, gain: gain,
-                              name: bgm.name };
+                              name: bgm.name, ctx: ctx };
           __rmDiagLog('audio: fallback BGM playing name=' +
-            bgm.name + ' (direct to destination)');
+            bgm.name + ' (fresh context, direct to ' +
+            'destination) state=' + ctx.state);
+          __rmNotifyNativeAudio({ type: 'audio-ok',
+            via: 'fallback-fresh-context' });
           return true;
         }).catch(function(e) {
           __rmDiagLog('audio: fallback BGM FAIL ' + e, 'error');
@@ -989,9 +1255,17 @@ final class GameViewController: UIViewController,
         });
       };
       function __rmSampleOutputPeak(done, tapNode, label) {
-        var ctx = __rmCollectContexts()[0];
         var master = tapNode || (window.WebAudio &&
           WebAudio._masterGainNode);
+        // v1.26: the analyser MUST live in the tap node's
+        // own context. Device log 2026-12-31 (MZ, two
+        // contexts): ctx was contexts[0] while the master
+        // gain belonged to the other context, so every
+        // tap threw "Source and destination nodes belong
+        // to different audio contexts", peak was never
+        // measured, and hard-reset/fallback never fired.
+        var ctx = (master && master.context) ||
+          __rmCollectContexts()[0];
         if (!ctx || !master || !ctx.createAnalyser) {
           __rmDiagLog('audio: output peak unavailable ' +
             '(no ctx/master/analyser)', 'warn');
@@ -1057,18 +1331,43 @@ final class GameViewController: UIViewController,
             __rmDiagLog('audio: verify BGM name=' +
               am._currentBgm.name + ' isPlaying=' + playing);
             __rmVolumeChain('verify');
+            if (playing === true &&
+                !(window.WebAudio &&
+                  WebAudio._masterGainNode)) {
+              // No master gain to tap (engine not fully
+              // up): output unverified, do not escalate
+              // into hard-reset/fallback on no evidence.
+              __rmDiagLog('audio: verify output unverified ' +
+                '(no master gain node)', 'warn');
+              __rmRecoveryActive = false;
+              return;
+            }
             if (playing === true) {
               var bgmCopy = {};
               for (var k2 in am._currentBgm) {
                 bgmCopy[k2] = am._currentBgm[k2];
               }
               __rmSampleOutputPeak(function(peak) {
-                if (peak === null) return;
-                if (peak >= 0.001) {
+                if (peak !== null && peak >= 0.001) {
                   __rmHardResetTried = false;
-                  __rmDiagLog('audio: output audible ' +
-                    '(peak=' + peak.toFixed(4) + ')');
+                  __rmDiagLog('audio: output signal present ' +
+                    'at master gain (peak=' +
+                    peak.toFixed(4) + ', pre-destination; ' +
+                    'if still inaudible press 恢复声音 again ' +
+                    'to escalate)');
+                  __rmNotifyNativeAudio({ type: 'audio-ok',
+                    via: 'master-gain-peak' });
                   return;
+                }
+                if (peak === null) {
+                  // Tap failed: output is UNVERIFIED, not
+                  // proven silent. Still escalate through
+                  // hard-reset/fallback instead of giving
+                  // up silently (v1.25 dead end).
+                  __rmDiagLog('audio: output peak ' +
+                    'unverified (analyser tap failed); ' +
+                    'escalating as if silent', 'warn');
+                  peak = 0;
                 }
                 // peak ~0 while engine claims playing.
                 if (!__rmHardResetTried && stage !== 'fallback') {
@@ -1105,10 +1404,10 @@ final class GameViewController: UIViewController,
                     .then(function(ok) {
                       if (!ok || !__rmFallbackBgm) return;
                       __rmSampleOutputPeak(function(fpeak) {
-                        if (fpeak !== null && fpeak < 0.001) {
+                        if (fpeak === null || fpeak < 0.001) {
                           __rmDiagLog('audio: fallback also ' +
-                            'silent (peak=' +
-                            fpeak.toFixed(4) + '); destination ' +
+                            'silent/unverified (peak=' +
+                            fpeak + '); destination ' +
                             'route dead, prompting reload',
                             'error');
                           __rmNotifyNativeAudio({
@@ -1392,7 +1691,36 @@ final class GameViewController: UIViewController,
             ? (Date.now() - __rmRecoveryStartedAt) : 0) +
           ' needsReplay=' + __rmAudioNeedsReplay);
         var manual = String(reason).indexOf('manual') === 0;
-        if (manual) __rmHardResetTried = false;
+        if (manual) {
+          __rmHardResetTried = false;
+          // v1.26 escalation: the analyser tap measures
+          // signal BEFORE the destination, so peak>0
+          // cannot prove audibility. The user's ears are
+          // the ground truth: a second manual 恢复声音
+          // within 90s means the first recovery (resume +
+          // force restart, maybe fallback) still produced
+          // no audible sound, i.e. the destination route
+          // is dead. Go straight to the native reload
+          // prompt instead of repeating a chain that
+          // already "succeeded" silently.
+          var nowMs = Date.now();
+          var sinceManual = nowMs - __rmLastManualRecoveryAt;
+          __rmLastManualRecoveryAt = nowMs;
+          if (sinceManual < 90000 && sinceManual > 3000) {
+            var amNow = window.AudioManager;
+            var bgmName = (amNow && amNow._currentBgm &&
+              amNow._currentBgm.name) || '?';
+            __rmDiagLog('audio: manual recovery again ' +
+              'within ' + Math.round(sinceManual / 1000) +
+              's; previous recovery inaudible, ' +
+              'destination route presumed dead, ' +
+              'prompting reload', 'error');
+            __rmNotifyNativeAudio({
+              type: 'silent-reload-prompt', bgm: bgmName });
+            return 'ack' + (seq ? ' #' + seq : '') + ' ' +
+              reason + ' escalated-reload-prompt';
+          }
+        }
         if (manual && __rmRecoveryActive) {
           // Manual recovery forcibly resets a possibly wedged
           // state machine instead of queueing behind it.
@@ -2879,11 +3207,10 @@ final class GameViewController: UIViewController,
                  "|" + root.lastPathComponent))
         schemeHandler.rootURL = root
         schemeHandler.disableCheatMenu = disableCheatMenuEnabled
-        importView.isHidden = true
-        webView.isHidden = false
-        menuButton.isHidden = false
-        virtualKeysView.isHidden = !virtualKeysEnabled
+        currentGameRoot = root
         isGameRunning = true
+        pageLoaded = true
+        showGame()
         updateNativeOverlayVisibility()
         applyKeepAwake()
         refreshUserScripts()
@@ -2922,73 +3249,6 @@ final class GameViewController: UIViewController,
 
     // MARK: - Import / diagnostics UI
 
-    private func buildImportView() {
-        importView = UIView(frame: view.bounds)
-        importView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        importView.backgroundColor = UIColor(white: 0.08, alpha: 1)
-        view.addSubview(importView)
-
-        let title = UILabel()
-        title.text = "RM 播放器"
-        title.font = .boldSystemFont(ofSize: 28)
-        title.textColor = .white
-        title.textAlignment = .center
-        title.translatesAutoresizingMaskIntoConstraints = false
-        importView.addSubview(title)
-
-        let hint = UILabel()
-        hint.text = "选择游戏的最外层文件夹即可（例如 PC 文件夹），\n壳会自动查找 www / index.html，不用逐层点进去。\n游戏文件只在原位置读取，不会复制几 GB 数据。"
-        hint.font = .systemFont(ofSize: 15)
-        hint.textColor = UIColor(white: 0.85, alpha: 1)
-        hint.numberOfLines = 0
-        hint.textAlignment = .center
-        hint.translatesAutoresizingMaskIntoConstraints = false
-        importView.addSubview(hint)
-
-        let pick = UIButton(type: .system)
-        pick.setTitle("选择游戏文件夹", for: .normal)
-        pick.titleLabel?.font = .boldSystemFont(ofSize: 19)
-        pick.setTitleColor(.white, for: .normal)
-        pick.backgroundColor = UIColor(red: 0.15, green: 0.45, blue: 0.95, alpha: 1)
-        pick.layer.cornerRadius = 12
-        pick.contentEdgeInsets = UIEdgeInsets(top: 14, left: 32, bottom: 14, right: 32)
-        pick.addTarget(self, action: #selector(pickFolder), for: .touchUpInside)
-        pick.translatesAutoresizingMaskIntoConstraints = false
-        importView.addSubview(pick)
-
-        activity = UIActivityIndicatorView(style: .large)
-        activity.color = .white
-        activity.hidesWhenStopped = true
-        activity.translatesAutoresizingMaskIntoConstraints = false
-        importView.addSubview(activity)
-
-        statusLabel = UILabel()
-        statusLabel.font = .systemFont(ofSize: 13)
-        statusLabel.textColor = UIColor(white: 0.75, alpha: 1)
-        statusLabel.numberOfLines = 0
-        statusLabel.textAlignment = .center
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        importView.addSubview(statusLabel)
-
-        NSLayoutConstraint.activate([
-            title.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
-            title.topAnchor.constraint(equalTo: importView.safeAreaLayoutGuide.topAnchor, constant: 36),
-            hint.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
-            hint.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 18),
-            hint.leadingAnchor.constraint(greaterThanOrEqualTo: importView.safeAreaLayoutGuide.leadingAnchor, constant: 24),
-            hint.trailingAnchor.constraint(lessThanOrEqualTo: importView.safeAreaLayoutGuide.trailingAnchor, constant: -24),
-            pick.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
-            pick.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 28),
-            activity.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
-            activity.topAnchor.constraint(equalTo: pick.bottomAnchor, constant: 20),
-            statusLabel.centerXAnchor.constraint(equalTo: importView.centerXAnchor),
-            statusLabel.topAnchor.constraint(equalTo: activity.bottomAnchor, constant: 12),
-            statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: importView.safeAreaLayoutGuide.leadingAnchor, constant: 24),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: importView.safeAreaLayoutGuide.trailingAnchor, constant: -24),
-            statusLabel.bottomAnchor.constraint(lessThanOrEqualTo: importView.safeAreaLayoutGuide.bottomAnchor, constant: -16)
-        ])
-    }
-
     /// Relaunch restore bypasses folder discovery, so the
     /// persisted diagnostics header can carry an outdated
     /// engine judgement forever (device 2026-12-30: MZ game
@@ -3021,14 +3281,229 @@ final class GameViewController: UIViewController,
     }
 
     private func showImport(message: String?) {
-        webView.isHidden = true
+        showHome()
+        homeController.setLibraryStatus(message)
+    }
+
+    // MARK: - Home UI (v1.26 读取 / 设置）
+
+    private func buildHome() {
+        homeController = HomeViewController()
+        homeController.host = self
+        addChild(homeController)
+        homeController.view.frame = view.bounds
+        homeController.view.autoresizingMask =
+            [.flexibleWidth, .flexibleHeight]
+        view.addSubview(homeController.view)
+        homeController.didMove(toParent: self)
+    }
+
+    func showHome() {
+        homeVisible = true
+        homeController.view.isHidden = false
+        view.bringSubviewToFront(homeController.view)
         menuButton.isHidden = true
         virtualKeysView.isHidden = true
-        importView.isHidden = false
-        statusLabel.text = message
-        isGameRunning = false
         updateNativeOverlayVisibility()
         applyKeepAwake()
+        setNeedsStatusBarAppearanceUpdate()
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+        } else {
+            UIViewController
+                .attemptRotationToDeviceOrientation()
+        }
+        homeController.refresh()
+    }
+
+    func showGame() {
+        homeVisible = false
+        homeController.view.isHidden = true
+        webView.isHidden = false
+        menuButton.isHidden = false
+        virtualKeysView.isHidden = !virtualKeysEnabled
+        view.bringSubviewToFront(virtualKeysView)
+        view.bringSubviewToFront(menuButton)
+        updateNativeOverlayVisibility()
+        applyKeepAwake()
+        setNeedsStatusBarAppearanceUpdate()
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            if let scene = view.window?.windowScene {
+                scene.requestGeometryUpdate(
+                    .iOS(interfaceOrientations: .landscape)) {
+                    _ in }
+            }
+        } else {
+            UIViewController
+                .attemptRotationToDeviceOrientation()
+        }
+    }
+
+    /// 读取 tab "继续游戏": start the selected game, or
+    /// just reveal it if the page is already running.
+    func continueGame() {
+        if isGameRunning && pageLoaded {
+            showGame()
+            // Re-assert display scaling after the home
+            // detour (window size may have changed).
+            webView.evaluateJavaScript(
+                "window.__rmApplyDisplayScale && " +
+                "window.__rmApplyDisplayScale('return-home');",
+                completionHandler: nil)
+            return
+        }
+        guard let root = currentGameRoot else {
+            pickFolder()
+            return
+        }
+        startGame(root: root)
+    }
+
+    func pickFolderFromHome() { pickFolder() }
+
+    func selectRecentGame(at index: Int) {
+        guard let root = GameStore.shared
+            .activateRecentGame(at: index),
+              FileManager.default.fileExists(
+                atPath: root.appendingPathComponent(
+                    "index.html").path) else {
+            simpleAlert(
+                title: "打不开这个游戏",
+                message: "文件夹可能已被移动或删除，" +
+                    "请重新选择游戏文件夹。")
+            homeController.refresh()
+            return
+        }
+        // Switching games: flush the old game's saves,
+        // drop its candidate/diagnostics, load the new one.
+        webView.evaluateJavaScript(
+            "window.__rmSaveFlush && window.__rmSaveFlush();",
+            completionHandler: nil)
+        saveStore?.flush()
+        lastCandidate = nil
+        lastPickedFolder = GameStore.shared.pickedFolderURL
+        refreshRestoredDiagnostics(root: root)
+        recordNativeDiagnostic(
+            "recent game selected index=\(index) " +
+            "name=\(GameStore.shared.savedDisplayName ?? "?")")
+        startGame(root: root)
+    }
+
+    func showHomeDiagnostics() {
+        if let candidate = lastCandidate,
+           let picked = lastPickedFolder {
+            showDiagnostics(candidate: candidate,
+                            picked: picked, canStart: false)
+        } else {
+            let saved = UserDefaults.standard.string(
+                forKey: "lastDiagnosticsText")
+            simpleAlert(title: "诊断信息",
+                        message: saved ?? "还没有导入过游戏。")
+        }
+    }
+
+    // Settings applied live from the 设置 tab. Anything
+    // needing a reload (画质 / 禁用作弊菜单） goes through
+    // its confirm flow so it never silently does nothing.
+    func applyFpsSetting() {
+        updateNativeOverlayVisibility()
+        refreshStatsLabel()
+        if pageLoaded {
+            setOverlay(function: "__rmSetFps", on: fpsEnabled)
+        }
+    }
+
+    func applyDiagSetting() {
+        updateNativeOverlayVisibility()
+        if pageLoaded {
+            setOverlay(function: "__rmSetDiag", on: diagEnabled)
+        }
+    }
+
+    func applyVirtualKeysSetting() {
+        virtualKeysView.applySettings(
+            VirtualKeySettings.load())
+        virtualKeysView.isHidden =
+            homeVisible || !virtualKeysEnabled
+        updateNativeOverlayVisibility()
+    }
+
+    func applyDisplayScaleSetting() {
+        recordNativeDiagnostic(
+            "display scale mode -> \(displayScaleMode) " +
+            "(\(displayScaleModeName))")
+        if pageLoaded {
+            webView.evaluateJavaScript(
+                "window.__rmSetDisplayScaleMode && " +
+                "window.__rmSetDisplayScaleMode(" +
+                "\(displayScaleMode));",
+                completionHandler: nil)
+        }
+    }
+
+    func chooseResolutionMode(_ mode: Int) {
+        guard mode != resolutionMode else { return }
+        if isGameRunning && pageLoaded {
+            confirmResolutionMode(mode)
+        } else {
+            resolutionMode = mode
+            recordNativeDiagnostic(
+                "resolution mode -> \(mode) (applies on " +
+                "next game start)")
+            homeController.refresh()
+        }
+    }
+
+    func toggleDisableCheatMenuFromSettings() {
+        if isGameRunning && pageLoaded {
+            confirmToggleDisableCheatMenu()
+        } else {
+            disableCheatMenuEnabled.toggle()
+            schemeHandler.disableCheatMenu =
+                disableCheatMenuEnabled
+            homeController.refresh()
+        }
+    }
+
+    func openCheatMenuFromSettings() {
+        guard isGameRunning && pageLoaded else {
+            simpleAlert(
+                title: "作弊菜单",
+                message: "先在「读取」里开始游戏，" +
+                    "作弊菜单在游戏内打开。")
+            return
+        }
+        showGame()
+        webView.evaluateJavaScript(
+            "window.__rmOpenCheatMenu && " +
+            "window.__rmOpenCheatMenu();",
+            completionHandler: nil)
+    }
+
+    func copyLogFromSettings(compact: Bool) {
+        guard pageLoaded else {
+            simpleAlert(
+                title: "还没有日志",
+                message: "先开始一次游戏，日志会在" +
+                    "游戏运行后生成。")
+            return
+        }
+        copyDiagnosticsLog(compact: compact)
+    }
+
+    func releaseMemoryFromSettings() {
+        guard pageLoaded else {
+            simpleAlert(
+                title: "游戏未运行",
+                message: "开始游戏后才能释放游戏缓存。")
+            return
+        }
+        releaseMemoryManually()
+    }
+
+    func clearSavesFromSettings() {
+        confirmClearSaves()
     }
 
     @objc private func pickFolder() {
@@ -3045,12 +3520,12 @@ final class GameViewController: UIViewController,
         lastPickedFolder = picked
         GameStore.shared.beginAccessing(picked)
         showImport(message: "正在自动查找游戏根目录…")
-        activity.startAnimating()
+        homeController.setLibraryBusy(true)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let candidates = GameStore.shared.discoverCandidates(in: picked)
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.activity.stopAnimating()
+                self.homeController.setLibraryBusy(false)
                 self.handle(candidates: candidates, picked: picked)
             }
         }
@@ -3085,7 +3560,8 @@ final class GameViewController: UIViewController,
     private func confirm(candidate: GameCandidate, picked: URL) {
         lastCandidate = candidate
         GameStore.shared.save(pickedFolder: picked,
-                              gameRootRelativePath: candidate.relativePath)
+                              gameRootRelativePath: candidate.relativePath,
+                              engine: candidate.engine)
         UserDefaults.standard.set(
             diagnosticsText(candidate: candidate, picked: picked),
             forKey: "lastDiagnosticsText")
@@ -3105,7 +3581,7 @@ final class GameViewController: UIViewController,
             lines.append("\(name)/：\(count < 0 ? "不存在" : "\(count) 个文件\(count >= 20000 ? "（已达统计上限）" : "")")")
         }
         if (candidate.subdirCounts["img"] ?? -1) >= 10000 {
-            lines.append("提示：图片文件很多（动态场景序列图），内存压力大；建议在 ☰ 菜单开启低清模式。壳已自动压低贴图缓存上限。")
+            lines.append("提示：图片文件很多（动态场景序列图），内存压力大；建议在主界面「设置」开启低清模式。壳已自动压低贴图缓存上限。")
         }
         if (candidate.subdirCounts["movies"] ?? -1) > 0 {
             lines.append("提示：movies 里的 webm 在 iOS 上可能播不了，mp4(H.264) 才稳。")
@@ -3131,12 +3607,12 @@ final class GameViewController: UIViewController,
     }
 
     private func showDiagnosticsNotFound(picked: URL) {
-        activity.startAnimating()
+        homeController.setLibraryBusy(true)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let listing = GameStore.shared.firstLevelListing(of: picked)
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.activity.stopAnimating()
+                self.homeController.setLibraryBusy(false)
                 var lines = ["在「\(picked.lastPathComponent)」里没找到含 index.html 且带 js/data/img 的目录。",
                              "可能原因：文件还没从 iCloud 下载完，或选错了文件夹。",
                              "", "一级目录清单："]
@@ -3223,7 +3699,7 @@ final class GameViewController: UIViewController,
         setOverlay(function: "__rmSetDiag", on: diagEnabled)
     }
 
-    private func updateNativeOverlayVisibility() {
+    func updateNativeOverlayVisibility() {
         guard statsLabel != nil, diagTextView != nil else { return }
         statsLabel.isHidden = !(isGameRunning && fpsEnabled)
         diagTextView.isHidden = !(isGameRunning && diagEnabled)
@@ -3285,7 +3761,7 @@ final class GameViewController: UIViewController,
         return parts.joined(separator: "·")
     }
 
-    private func refreshStatsLabel() {
+    func refreshStatsLabel() {
         guard statsLabel != nil, !statsLabel.isHidden else { return }
         let fresh = lastJSFpsAt.map {
             Date().timeIntervalSince($0) < 3
@@ -3297,7 +3773,7 @@ final class GameViewController: UIViewController,
                                       : fpsText + " " + mem
     }
 
-    private func applyKeepAwake() {
+    func applyKeepAwake() {
         UIApplication.shared.isIdleTimerDisabled =
             keepAwakeEnabled && isGameRunning
     }
@@ -3336,146 +3812,44 @@ final class GameViewController: UIViewController,
         gesture.setTranslation(.zero, in: view)
     }
 
+    /// In-game menu (v1.26): only essentials. All
+    /// settings moved to the home 设置 tab.
     @objc private func showMenu() {
-        let version = Bundle.main.infoDictionary?[
-            "CFBundleShortVersionString"] as? String ?? "?"
-        let build = Bundle.main.infoDictionary?[
-            "CFBundleVersion"] as? String ?? "?"
-        let imageCount = lastCandidate?.subdirCounts["img"]
-            ?? UserDefaults.standard.integer(
-                forKey: "lastImageFileCount")
-        let summary = "画质：\(resolutionModeName) · " +
-            "帧率内存：\(fpsEnabled ? "开" : "关") · " +
-            "诊断：\(diagEnabled ? "开" : "关") · " +
-            "虚拟按键：\(virtualKeysEnabled ? "开" : "关") · " +
-            "防息屏：\(keepAwakeEnabled ? "开" : "关")" +
-            (imageCount >= 10000
-             ? "\n图片很多（\(imageCount) 张），爆内存时建议超低清"
-             : "")
         let alert = UIAlertController(
-            title: "RM 播放器 v\(version) (\(build))",
-            message: summary, preferredStyle: .actionSheet)
-        // Resolution tiers with a checkmark on the current
-        // one; picking another asks before reloading.
-        let tierNames = ["原画", "低清 960×540",
-                         "超低清 640×360"]
-        for mode in 0...2 {
-            var title = (mode == resolutionMode ? "✓ " : "　") +
-                "画质：" + tierNames[mode]
-            if mode == 2 && imageCount >= 10000 &&
-                resolutionMode < 2 {
-                title += "（图片很多，建议）"
-            }
-            alert.addAction(UIAlertAction(
-                title: title, style: .default) { [weak self] _ in
-                self?.confirmResolutionMode(mode)
-            })
-        }
+            title: appVersionText,
+            message: "画质：\(resolutionModeName) · " +
+                "缩放：\(displayScaleModeName) · " +
+                "虚拟按键：\(virtualKeysEnabled ? "开" : "关")",
+            preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(
-            title: (fpsEnabled ? "✓ " : "　") +
-                "帧率+内存显示（左上）",
-            style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.fpsEnabled.toggle()
-            self.updateNativeOverlayVisibility()
-            self.refreshStatsLabel()
-            self.setOverlay(function: "__rmSetFps",
-                            on: self.fpsEnabled)
+            title: "返回主界面", style: .default) {
+            [weak self] _ in self?.showHome()
         })
         alert.addAction(UIAlertAction(
-            title: (diagEnabled ? "✓ " : "　") + "诊断日志浮层",
-            style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.diagEnabled.toggle()
-            self.updateNativeOverlayVisibility()
-            self.setOverlay(function: "__rmSetDiag",
-                            on: self.diagEnabled)
-        })
-        alert.addAction(UIAlertAction(
-            title: "复制精简日志（推荐）",
-            style: .default) { [weak self] _ in
-            self?.copyDiagnosticsLog(compact: true)
-        })
-        alert.addAction(UIAlertAction(
-            title: "复制完整日志",
-            style: .default) { [weak self] _ in
-            self?.copyDiagnosticsLog(compact: false)
-        })
-        alert.addAction(UIAlertAction(
-            title: "立即释放内存",
-            style: .default) { [weak self] _ in
-            self?.releaseMemoryManually()
-        })
-        alert.addAction(UIAlertAction(
-            title: (virtualKeysEnabled ? "✓ " : "　") + "虚拟按键",
-            style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.virtualKeysEnabled.toggle()
-            self.virtualKeysView.isHidden =
-                !self.virtualKeysEnabled
-            self.updateNativeOverlayVisibility()
-        })
-        alert.addAction(UIAlertAction(
-            title: (keepAwakeEnabled ? "✓ " : "　") +
-                "游戏时防息屏",
-            style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.keepAwakeEnabled.toggle()
-            self.applyKeepAwake()
-        })
-        alert.addAction(UIAlertAction(
-            title: "作弊菜单",
-            style: .default) { [weak self] _ in
-            self?.webView.evaluateJavaScript(
-                "window.__rmOpenCheatMenu && window.__rmOpenCheatMenu();",
-                completionHandler: nil)
-        })
-        alert.addAction(UIAlertAction(
-            title: disableCheatMenuEnabled
-                ? "禁用游戏作弊菜单：开（点按关闭）"
-                : "禁用游戏作弊菜单：关（点按开启）",
-            style: .default) { [weak self] _ in
-            self?.confirmToggleDisableCheatMenu()
-        })
-        alert.addAction(UIAlertAction(
-            title: "恢复声音",
-            style: .default) { [weak self] _ in
-            // Manual fallback when automatic foreground
-            // recovery misses: full native session + JS
-            // resume/replay flow.
+            title: "恢复声音", style: .default) {
+            [weak self] _ in
             self?.scheduleAudioRecovery(reason: "manual-menu")
         })
         alert.addAction(UIAlertAction(
-            title: "重载游戏…",
-            style: .default) { [weak self] _ in
-            self?.confirmReloadGame()
+            title: "重载游戏…", style: .default) {
+            [weak self] _ in self?.confirmReloadGame()
         })
         alert.addAction(UIAlertAction(
-            title: "诊断信息",
-            style: .default) { [weak self] _ in
-            guard let self = self,
-                  let candidate = self.lastCandidate,
-                  let picked = self.lastPickedFolder else {
-                let saved = UserDefaults.standard.string(
-                    forKey: "lastDiagnosticsText")
-                self?.simpleAlert(
-                    title: "诊断信息",
-                    message: saved ?? "还没有导入过游戏。")
-                return
-            }
-            self.showDiagnostics(candidate: candidate,
-                                 picked: picked,
-                                 canStart: false)
+            title: "复制精简日志", style: .default) {
+            [weak self] _ in
+            self?.copyDiagnosticsLog(compact: true)
         })
         alert.addAction(UIAlertAction(
-            title: "更换游戏文件夹",
+            title: (virtualKeysEnabled ? "✓ " : "　") +
+                "虚拟按键",
             style: .default) { [weak self] _ in
-            self?.pickFolder()
+            guard let self = self else { return }
+            self.virtualKeysEnabled.toggle()
+            self.applyVirtualKeysSetting()
         })
         alert.addAction(UIAlertAction(
-            title: "清除存档数据…",
-            style: .destructive) { [weak self] _ in
-            self?.confirmClearSaves()
+            title: "立即释放内存", style: .default) {
+            [weak self] _ in self?.releaseMemoryManually()
         })
         alert.addAction(UIAlertAction(title: "继续游戏",
                                       style: .cancel))
@@ -3490,7 +3864,7 @@ final class GameViewController: UIViewController,
     /// memory-warning path (truncate to cap + texture GC
     /// + static audio buffers), on demand before a heavy
     /// scene. In-use textures are untouched.
-    private func releaseMemoryManually() {
+    func releaseMemoryManually() {
         let js = "(window.__rmClearImageCaches ? " +
             "window.__rmClearImageCaches('manual') : 'missing');" +
             "(window.__rmClearAudioCaches ? " +
@@ -3516,7 +3890,7 @@ final class GameViewController: UIViewController,
     /// function was missing in the live page. Now: log the JS
     /// ack/error natively, and if the setter is missing, evaluate
     /// the (idempotent) bootstrap into the live page and retry.
-    private func setOverlay(function: String, on: Bool) {
+    func setOverlay(function: String, on: Bool) {
         let js = "(window.\(function) ? window.\(function)(\(on)) " +
                  ": 'missing \(function)');"
         webView.evaluateJavaScript(js) { [weak self] result, error in
@@ -3534,6 +3908,7 @@ final class GameViewController: UIViewController,
                 let bootstrap = Self.bootstrapJS(
                     fps: self.fpsEnabled,
                     resolutionMode: self.resolutionMode,
+                    displayScaleMode: self.displayScaleMode,
                     diag: self.diagEnabled,
                     physicalMemoryMB: Int(
                         ProcessInfo.processInfo.physicalMemory
@@ -3559,7 +3934,7 @@ final class GameViewController: UIViewController,
     /// effect after a reload. Warn about unsaved progress,
     /// then reload immediately (chosen over a passive
     /// hint so the setting never looks broken).
-    private func confirmResolutionMode(_ mode: Int) {
+    func confirmResolutionMode(_ mode: Int) {
         guard mode != resolutionMode else { return }
         let names = ["原画", "低清 960×540", "超低清 640×360"]
         let detail: String
@@ -3616,7 +3991,7 @@ final class GameViewController: UIViewController,
     /// index.html, so toggling only takes effect after a reload.
     /// Default on; turning it off restores the game's own cheat
     /// menu for comparison. Game files are never modified.
-    private func confirmToggleDisableCheatMenu() {
+    func confirmToggleDisableCheatMenu() {
         let turningOn = !disableCheatMenuEnabled
         let alert = UIAlertController(
             title: turningOn ? "开启「禁用游戏作弊菜单」？"
@@ -3664,7 +4039,7 @@ final class GameViewController: UIViewController,
         present(alert, animated: true)
     }
 
-    private func confirmClearSaves() {
+    func confirmClearSaves() {
         let alert = UIAlertController(
             title: "清除存档数据？",
             message: "会删掉这个壳里所有游戏的存档（原生大容量存档 + localStorage / IndexedDB），无法恢复。游戏文件本身不受影响。",
@@ -3695,7 +4070,7 @@ final class GameViewController: UIViewController,
     /// Asks JS for the full log text; the reply arrives via the
     /// rmCopyLog message handler, which prepends shell/game info and
     /// puts it on the native pasteboard.
-    private func copyDiagnosticsLog(compact: Bool) {
+    func copyDiagnosticsLog(compact: Bool) {
         let exporter = compact ? "__rmDiagExportCompact"
                                : "__rmDiagExport"
         let js = "window.webkit && " +
@@ -3740,10 +4115,16 @@ final class GameViewController: UIViewController,
         NSLog("RMPlayer: \(line)")
     }
 
-    private func scheduleAudioRecovery(reason: String) {
-        // Foreground return: stop the background keep-alive
-        // tone first, then re-activate + JS force restart.
-        stopBackgroundKeepAliveIfNeeded()
+    func scheduleAudioRecovery(reason: String) {
+        // Foreground return: do NOT stop the background
+        // keep-alive tone in the same second as the JS
+        // resume (device log 2026-12-31: keep-alive stop
+        // and foreground triggers all at 10:07:57, first
+        // resume then failed "Failed to start the audio
+        // device"). Keep it running until JS confirms
+        // output (audio-ok bridge) or an 8s safety timeout,
+        // so the session hand-back has no gap.
+        armKeepAliveDelayedStop()
         let sessionOK = AppDelegate.activatePlaybackAudioSession()
         AppDelegate.activatePlaybackAudioSessionWithRetries()
         audioRecoverySequence += 1
@@ -3793,6 +4174,7 @@ final class GameViewController: UIViewController,
                         let bootstrap = Self.bootstrapJS(
                             fps: self.fpsEnabled,
                             resolutionMode: self.resolutionMode,
+                            displayScaleMode: self.displayScaleMode,
                             diag: self.diagEnabled,
                             physicalMemoryMB: Int(
                                 ProcessInfo.processInfo.physicalMemory
@@ -3901,15 +4283,44 @@ final class GameViewController: UIViewController,
     /// background (still playing) or was killed (failed).
     /// Only the first foreground trigger of a cycle stops
     /// it; later triggers in the burst are no-ops.
+    private var keepAliveStopArmed = false
+
+    /// Arm the one-shot delayed keep-alive stop for this
+    /// foreground return (see scheduleAudioRecovery).
+    private func armKeepAliveDelayedStop() {
+        guard keepAliveStartedThisBackground,
+              !keepAliveStopArmed else { return }
+        keepAliveStopArmed = true
+        recordNativeDiagnostic(
+            "audio keep-alive held during recovery " +
+            "(stops on JS audio-ok or in 8s)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            [weak self] in
+            guard let self = self,
+                  self.keepAliveStartedThisBackground else {
+                return
+            }
+            self.recordNativeDiagnostic(
+                "audio keep-alive safety timeout stop")
+            self.stopBackgroundKeepAliveIfNeeded()
+        }
+    }
+
     private func stopBackgroundKeepAliveIfNeeded() {
         guard keepAliveStartedThisBackground else { return }
         keepAliveStartedThisBackground = false
+        keepAliveStopArmed = false
         let result = AppDelegate.stopBackgroundKeepAlive()
+        // Re-activate immediately after stopping so the
+        // session never sits deactivated between the
+        // keep-alive tone ending and WebAudio resuming.
+        let sessionOK = AppDelegate.activatePlaybackAudioSession()
         lastKeepAliveOutcome =
             AppDelegate.keepAliveState == "failed"
             ? "failed" : "active"
         recordNativeDiagnostic(
-            "audio \(result) outcome=\(lastKeepAliveOutcome)")
+            "audio \(result) outcome=\(lastKeepAliveOutcome) " +
+            "session-reactivate=\(sessionOK ? "ok" : "FAIL")")
     }
 
     func userContentController(_ userContentController: WKUserContentController,
@@ -3934,6 +4345,12 @@ final class GameViewController: UIViewController,
                             "low (\(volume)); user should " +
                             "raise volume")
                     }
+                case "audio-ok":
+                    let via = payload["via"] as? String ?? "?"
+                    recordNativeDiagnostic(
+                        "audio JS confirmed output via=\(via); " +
+                        "stopping keep-alive")
+                    stopBackgroundKeepAliveIfNeeded()
                 case "silent-reload-prompt":
                     recordNativeDiagnostic(
                         "audio silent after hard reset + " +
@@ -3984,6 +4401,7 @@ final class GameViewController: UIViewController,
             : "\n---- 原生侧记录 ----\n" +
               nativeDiagnostics.joined(separator: "\n") + "\n"
         let settings = "当前设置：画质=\(resolutionModeName) " +
+            "缩放=\(displayScaleModeName) " +
             "帧率内存=\(fpsEnabled ? "开" : "关") " +
             "诊断=\(diagEnabled ? "开" : "关") " +
             "虚拟按键=\(virtualKeysEnabled ? "开" : "关") " +
@@ -3992,7 +4410,7 @@ final class GameViewController: UIViewController,
             (jsMemory.isEmpty ? "" : " JS: \(jsMemory)") +
             "（壳=壳进程 footprint，缓存为 JS 估算，" +
             "WebContent 进程内存不可测）\n"
-        let header = "RM 播放器 v\(version) (\(build)) " +
+        let header = "RM Player v\(version) (\(build)) " +
                      (copyMode == "compact" ? "精简" : "完整") +
                      "诊断日志\n" +
                      "上次终止原因：\(terminationText)" +
@@ -4186,7 +4604,7 @@ final class GameViewController: UIViewController,
         presentAlertQueued(alert, label: "silent-reload-prompt")
     }
 
-    private func simpleAlert(title: String, message: String) {
+    func simpleAlert(title: String, message: String) {
         let alert = UIAlertController(title: title, message: message,
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "好", style: .default))
@@ -4327,10 +4745,10 @@ final class GameViewController: UIViewController,
             // a save avoids replaying the peak that jetsam'd.
             var hints: [String] = []
             if self.diagEnabled {
-                hints.append("在 ☰ 菜单关掉诊断日志浮层")
+                hints.append("在主界面「设置」关掉诊断日志浮层")
             }
             if imageCount >= 10000 && self.resolutionMode < 2 {
-                hints.append("在 ☰ 菜单切到超低清 640×360")
+                hints.append("在主界面「设置」切到超低清 640×360")
             } else if self.resolutionMode == 2 {
                 hints.append("保持超低清模式开启")
             } else if !self.lowResEnabled {
@@ -4349,12 +4767,77 @@ final class GameViewController: UIViewController,
 
 // MARK: - Virtual keys overlay
 
+/// Customisable virtual-key layout (v1.26), persisted in
+/// UserDefaults. Defaults reproduce the v1.25 layout.
+struct VirtualKeySettings {
+    var size: Double = 58        // button edge, pt
+    var opacity: Double = 0.30   // background alpha
+    var spacing: Double = 6      // gap between buttons
+    var margin: Double = 14      // distance from safe area
+    var leftHanded: Bool = false // swap dpad / actions
+    var showDirection: Bool = true
+    var showConfirm: Bool = true
+    var showCancel: Bool = true
+    var showMenu: Bool = true
+    var showShift: Bool = true
+    var iconLabels: Bool = false // ✓/✕/☰/» instead of text
+
+    static func load() -> VirtualKeySettings {
+        let d = UserDefaults.standard
+        var v = VirtualKeySettings()
+        if let x = d.object(forKey: "vkSize") as? Double {
+            v.size = min(max(x, 40), 88)
+        }
+        if let x = d.object(forKey: "vkOpacity") as? Double {
+            v.opacity = min(max(x, 0.10), 0.85)
+        }
+        if let x = d.object(forKey: "vkSpacing") as? Double {
+            v.spacing = min(max(x, 2), 18)
+        }
+        if let x = d.object(forKey: "vkMargin") as? Double {
+            v.margin = min(max(x, 4), 48)
+        }
+        v.leftHanded = d.bool(forKey: "vkLeftHanded")
+        func flag(_ key: String) -> Bool {
+            d.object(forKey: key) as? Bool ?? true
+        }
+        v.showDirection = flag("vkShowDirection")
+        v.showConfirm = flag("vkShowConfirm")
+        v.showCancel = flag("vkShowCancel")
+        v.showMenu = flag("vkShowMenu")
+        v.showShift = flag("vkShowShift")
+        v.iconLabels = d.bool(forKey: "vkIconLabels")
+        return v
+    }
+
+    func save() {
+        let d = UserDefaults.standard
+        d.set(size, forKey: "vkSize")
+        d.set(opacity, forKey: "vkOpacity")
+        d.set(spacing, forKey: "vkSpacing")
+        d.set(margin, forKey: "vkMargin")
+        d.set(leftHanded, forKey: "vkLeftHanded")
+        d.set(showDirection, forKey: "vkShowDirection")
+        d.set(showConfirm, forKey: "vkShowConfirm")
+        d.set(showCancel, forKey: "vkShowCancel")
+        d.set(showMenu, forKey: "vkShowMenu")
+        d.set(showShift, forKey: "vkShowShift")
+        d.set(iconLabels, forKey: "vkIconLabels")
+    }
+
+    static func reset() {
+        VirtualKeySettings().save()
+    }
+}
+
 final class VirtualKeysView: UIView {
     /// (type, key, code, keyCode, MV/MZ Input state name)
     var keyHandler: ((String, String, String, Int, String) -> Void)?
+    private var settings = VirtualKeySettings.load()
 
     private struct KeySpec {
         var title: String
+        var iconTitle: String
         var key: String
         var code: String
         var keyCode: Int
@@ -4376,27 +4859,44 @@ final class VirtualKeysView: UIView {
         return hit === self ? nil : hit
     }
 
+    func applySettings(_ newSettings: VirtualKeySettings) {
+        settings = newSettings
+        subviews.forEach { $0.removeFromSuperview() }
+        build()
+    }
+
     private func makeButton(_ spec: KeySpec) -> UIButton {
         let button = UIButton(type: .custom)
-        button.setTitle(spec.title, for: .normal)
-        button.titleLabel?.font = .boldSystemFont(ofSize: 15)
-        button.setTitleColor(UIColor(white: 1, alpha: 0.9), for: .normal)
-        button.backgroundColor = UIColor(white: 0, alpha: 0.30)
-        button.layer.cornerRadius = 14
+        button.setTitle(settings.iconLabels
+                        ? spec.iconTitle : spec.title,
+                        for: .normal)
+        button.titleLabel?.font = .boldSystemFont(
+            ofSize: max(13, CGFloat(settings.size) * 0.26))
+        button.setTitleColor(UIColor(white: 1, alpha: 0.92),
+                             for: .normal)
+        let idle = UIColor(white: 0,
+                           alpha: CGFloat(settings.opacity))
+        button.backgroundColor = idle
+        button.layer.cornerRadius =
+            CGFloat(settings.size) * 0.24
         button.layer.borderWidth = 1
-        button.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
+        button.layer.borderColor =
+            UIColor(white: 1, alpha: 0.35).cgColor
         button.translatesAutoresizingMaskIntoConstraints = false
-        button.widthAnchor.constraint(equalToConstant: 58).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 58).isActive = true
+        button.widthAnchor.constraint(
+            equalToConstant: CGFloat(settings.size)).isActive = true
+        button.heightAnchor.constraint(
+            equalToConstant: CGFloat(settings.size)).isActive = true
         let down = UIAction { [weak self] _ in
-            button.backgroundColor = UIColor(white: 1, alpha: 0.55)
+            button.backgroundColor =
+                UIColor(white: 1, alpha: 0.55)
             button.layer.borderColor =
                 UIColor(white: 1, alpha: 0.95).cgColor
             self?.keyHandler?("keydown", spec.key, spec.code,
                               spec.keyCode, spec.name)
         }
         let up = UIAction { [weak self] _ in
-            button.backgroundColor = UIColor(white: 0, alpha: 0.30)
+            button.backgroundColor = idle
             button.layer.borderColor =
                 UIColor(white: 1, alpha: 0.35).cgColor
             self?.keyHandler?("keyup", spec.key, spec.code,
@@ -4408,36 +4908,78 @@ final class VirtualKeysView: UIView {
     }
 
     private func build() {
-        let up = makeButton(KeySpec(title: "↑", key: "ArrowUp", code: "ArrowUp", keyCode: 38, name: "up"))
-        let down = makeButton(KeySpec(title: "↓", key: "ArrowDown", code: "ArrowDown", keyCode: 40, name: "down"))
-        let left = makeButton(KeySpec(title: "←", key: "ArrowLeft", code: "ArrowLeft", keyCode: 37, name: "left"))
-        let right = makeButton(KeySpec(title: "→", key: "ArrowRight", code: "ArrowRight", keyCode: 39, name: "right"))
-        let confirm = makeButton(KeySpec(title: "确定", key: "Enter", code: "Enter", keyCode: 13, name: "ok"))
-        let cancel = makeButton(KeySpec(title: "取消", key: "Escape", code: "Escape", keyCode: 27, name: "cancel"))
-        let menu = makeButton(KeySpec(title: "菜单", key: "Escape", code: "Escape", keyCode: 27, name: "escape"))
-        let shift = makeButton(KeySpec(title: "冲刺", key: "Shift", code: "ShiftLeft", keyCode: 16, name: "shift"))
+        let spacing = CGFloat(settings.spacing)
+        let margin = CGFloat(settings.margin)
+        var constraints: [NSLayoutConstraint] = []
 
-        let dpadRow = UIStackView(arrangedSubviews: [left, down, right])
-        dpadRow.axis = .horizontal
-        dpadRow.spacing = 6
-        let dpad = UIStackView(arrangedSubviews: [up, dpadRow])
-        dpad.axis = .vertical
-        dpad.alignment = .center
-        dpad.spacing = 6
-        dpad.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(dpad)
+        if settings.showDirection {
+            let up = makeButton(KeySpec(title: "↑", iconTitle: "↑", key: "ArrowUp", code: "ArrowUp", keyCode: 38, name: "up"))
+            let down = makeButton(KeySpec(title: "↓", iconTitle: "↓", key: "ArrowDown", code: "ArrowDown", keyCode: 40, name: "down"))
+            let left = makeButton(KeySpec(title: "←", iconTitle: "←", key: "ArrowLeft", code: "ArrowLeft", keyCode: 37, name: "left"))
+            let right = makeButton(KeySpec(title: "→", iconTitle: "→", key: "ArrowRight", code: "ArrowRight", keyCode: 39, name: "right"))
+            let dpadRow = UIStackView(
+                arrangedSubviews: [left, down, right])
+            dpadRow.axis = .horizontal
+            dpadRow.spacing = spacing
+            let dpad = UIStackView(arrangedSubviews: [up, dpadRow])
+            dpad.axis = .vertical
+            dpad.alignment = .center
+            dpad.spacing = spacing
+            dpad.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(dpad)
+            if settings.leftHanded {
+                constraints.append(
+                    dpad.trailingAnchor.constraint(
+                        equalTo: safeAreaLayoutGuide.trailingAnchor,
+                        constant: -margin))
+            } else {
+                constraints.append(
+                    dpad.leadingAnchor.constraint(
+                        equalTo: safeAreaLayoutGuide.leadingAnchor,
+                        constant: margin))
+            }
+            constraints.append(
+                dpad.bottomAnchor.constraint(
+                    equalTo: safeAreaLayoutGuide.bottomAnchor,
+                    constant: -margin))
+        }
 
-        let actions = UIStackView(arrangedSubviews: [menu, shift, cancel, confirm])
-        actions.axis = .horizontal
-        actions.spacing = 6
-        actions.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(actions)
-
-        NSLayoutConstraint.activate([
-            dpad.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 14),
-            dpad.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -14),
-            actions.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            actions.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -14)
-        ])
+        var actionSpecs: [KeySpec] = []
+        if settings.showMenu {
+            actionSpecs.append(KeySpec(title: "菜单", iconTitle: "☰", key: "Escape", code: "Escape", keyCode: 27, name: "escape"))
+        }
+        if settings.showShift {
+            actionSpecs.append(KeySpec(title: "冲刺", iconTitle: "»", key: "Shift", code: "ShiftLeft", keyCode: 16, name: "shift"))
+        }
+        if settings.showCancel {
+            actionSpecs.append(KeySpec(title: "取消", iconTitle: "✕", key: "Escape", code: "Escape", keyCode: 27, name: "cancel"))
+        }
+        if settings.showConfirm {
+            actionSpecs.append(KeySpec(title: "确定", iconTitle: "✓", key: "Enter", code: "Enter", keyCode: 13, name: "ok"))
+        }
+        if !actionSpecs.isEmpty {
+            let actions = UIStackView(
+                arrangedSubviews: actionSpecs.map(makeButton))
+            actions.axis = .horizontal
+            actions.spacing = spacing
+            actions.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(actions)
+            if settings.leftHanded {
+                constraints.append(
+                    actions.leadingAnchor.constraint(
+                        equalTo: safeAreaLayoutGuide.leadingAnchor,
+                        constant: margin))
+            } else {
+                constraints.append(
+                    actions.trailingAnchor.constraint(
+                        equalTo: safeAreaLayoutGuide.trailingAnchor,
+                        constant: -margin))
+            }
+            constraints.append(
+                actions.bottomAnchor.constraint(
+                    equalTo: safeAreaLayoutGuide.bottomAnchor,
+                    constant: -margin))
+        }
+        NSLayoutConstraint.activate(constraints)
     }
 }

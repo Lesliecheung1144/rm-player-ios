@@ -283,7 +283,7 @@ def main():
     swift_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "..", "RMPlayer", "GameViewController.swift")
     swift = open(swift_path, encoding="utf-8").read()
-    m = re.search(r'func bootstrapJS\(fps: Bool,\s*resolutionMode: Int, diag: Bool,.*?previousTermination: String\) -> String \{.*?#\"\"\"(.*?)\"\"\"#',
+    m = re.search(r'func bootstrapJS\(fps: Bool,\s*resolutionMode: Int,\s*displayScaleMode: Int,\s*diag: Bool,.*?previousTermination: String\) -> String \{.*?#\"\"\"(.*?)\"\"\"#',
                   swift, re.S)
     check("bootstrapJS template found", m is not None)
     check("fps/resolution persisted keys + legacy migration",
@@ -300,17 +300,16 @@ def main():
           and "keepAwakeEnabled" in swift
           and "isIdleTimerDisabled" in swift
           and "releaseMemoryManually" in swift
-          and "复制精简日志（推荐）" in swift
-          and "复制完整日志" in swift)
+          and "复制精简日志" in swift)
     check("diag persisted key + menu + copy bridge",
           '"diagEnabled"' in swift and "复制精简日志" in swift
           and '"rmCopyLog"' in swift and "UIPasteboard" in swift)
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 1.25 build 26 (both configs)",
-          pbx.count("MARKETING_VERSION = 1.25;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 26;") == 2)
+    check("version 2.0 build 27 (both configs)",
+          pbx.count("MARKETING_VERSION = 2.0;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 27;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -325,7 +324,7 @@ def main():
           "__rmImageCachePixelLimit" in swift
           and "GC_MAX_IDLE" in swift
           and "textureGC" in swift
-          and "图片很多，建议" in swift
+          and "图片很多" in swift
           and "lastImageFileCount" in swift)
     check("audio: native ack receipts + numbered triggers",
           "audio JS ack" in swift
@@ -525,8 +524,52 @@ def main():
           and "__rmBootstrapInstalled" in swift
           and "document.documentElement.appendChild(fpsDiv)" in swift
           and "document.documentElement.appendChild(diagDiv)" in swift)
-    check("canvas fit left to engine (no canvas stretch rule)",
-          "canvas{" not in swift and "width:100%;height:100%" in swift)
+    check("display scaling modes + touch rect patch (v2.0)",
+          "__rmDisplayScaleCalc" in swift
+          and "__rmSetDisplayScaleMode" in swift
+          and "__rmPatchPageToCanvas" in swift
+          and "getBoundingClientRect" in swift
+          and '"displayScaleMode"' in swift
+          and "display: mode=" in swift)
+    home_swift = open(os.path.join(os.path.dirname(swift_path),
+                                   "HomeViewController.swift"),
+                      encoding="utf-8").read()
+    check("home UI: two tabs + native lists + settings moved",
+          "UITabBarController" in home_swift
+          and '"读取"' in home_swift and '"设置"' in home_swift
+          and ".insetGrouped" in home_swift
+          and "systemName:" in home_swift
+          and "自定义按键" in home_swift
+          and "复制精简日志" in home_swift
+          and "清除存档数据" in home_swift
+          and "HomeViewController.swift" in pbx)
+    check("in-game menu slimmed to essentials",
+          "返回主界面" in swift
+          and swift.count("confirmResolutionMode(mode)") >= 1
+          and "画质：" in swift)
+    check("virtual key customisation persisted + defaults",
+          "struct VirtualKeySettings" in swift
+          and '"vkSize"' in swift and '"vkLeftHanded"' in swift
+          and '"vkShowConfirm"' in swift
+          and "applySettings" in swift)
+    store_swift = open(os.path.join(os.path.dirname(swift_path),
+                                    "GameStore.swift"),
+                       encoding="utf-8").read()
+    check("recent games bookmark list + identity switch",
+          "recentGames" in store_swift
+          and "activateRecentGame" in store_swift
+          and "recordRecent" in store_swift)
+    check("audio v2.0: analyser same-context + fresh-context fallback",
+          "master.context" in swift
+          and "different audio contexts" in swift
+          and "fresh context" in swift
+          and "audio-ok" in swift
+          and "armKeepAliveDelayedStop" in swift
+          and "escalated-reload-prompt" in swift)
+    check("rename RM Player, bundle id unchanged",
+          "<string>RM Player</string>" in info_plist
+          and "RM Player v" in swift
+          and "com.leslie.rmplayer" in pbx)
     if m:
         template = m.group(1)
         harness = r'''
@@ -536,6 +579,7 @@ function run(fps, lowRes, withGraphics) {
   const js = template
     .replace('\\#(fps ? "true" : "false")', String(fps))
     .replace('\\#(resolutionMode)', String(lowRes))
+    .replace('\\#(displayScaleMode)', '0')
     .replace('\\#(diag ? "true" : "false")', 'false')
     .replace('\\#(physicalMemoryMB)', '6144')
     .replace('\\#(imageFileCount)', '58000')
@@ -552,10 +596,23 @@ function run(fps, lowRes, withGraphics) {
   global.addEventListener = (t, f) => { (listeners['win:' + t] = listeners['win:' + t] || []).push(f); };
   global.dispatchEvent = e => { (global.__dispatched = global.__dispatched || []).push(['win', e.type, e.keyCode]); return true; };
   global.__dispatched = [];
+  global.innerWidth = 852; global.innerHeight = 393;
+  const canvasFake = { width: 816, height: 624,
+    style: { props: {},
+      setProperty(k, v) { this.props[k] = v; },
+      removeProperty(k) { delete this.props[k]; } },
+    getBoundingClientRect() {
+      const w = parseFloat(this.style.props.width) || 400;
+      const h = parseFloat(this.style.props.height) || 300;
+      return { left: (852 - w) / 2, top: (393 - h) / 2,
+               width: w, height: h }; } };
+  global.__canvasFake = canvasFake;
   global.document = {
     body: null, documentElement: body, head: body,
-    querySelector: () => metas[0],
-    querySelectorAll: () => metas,
+    querySelector: (sel) => sel === 'canvas' ? canvasFake
+                                            : metas[0],
+    querySelectorAll: (sel) => sel === 'canvas'
+      ? [canvasFake] : metas,
     createElement: () => ({ style: {}, textContent: '', parentNode: null }),
     addEventListener: (t, f) => { (listeners[t] = listeners[t] || []).push(f); },
     dispatchEvent: e => { (global.__dispatched = global.__dispatched || []).push(['doc', e.type, e.keyCode]); return true; },
@@ -574,6 +631,9 @@ function run(fps, lowRes, withGraphics) {
   global.KeyboardEvent = class { constructor(type, opts) { this.type = type; Object.assign(this, opts); } };
   if (withGraphics) {
     global.Graphics = { width: 816, height: 624, _realScale: 1,
+      _canvas: canvasFake,
+      pageToCanvasX(x) { return Math.round(x / this._realScale); },
+      pageToCanvasY(y) { return Math.round(y / this._realScale); },
       _updateRealScale() { this._realScale = 1; },
       _renderer: { resolution: 2, resized: null,
                    resize(w, h) { this.resized = [w, h]; } } };
@@ -686,6 +746,16 @@ function run(fps, lowRes, withGraphics) {
     loadMapData(id) { this.loaded = true; return id; },
     isMapLoaded() { return this.loaded; } };
   intervals.forEach(f => { try { f(); } catch (e) {} });
+  out.displayFit = global.__rmDisplayScaleCalc(0, 852, 393, 816, 624);
+  out.displayFill = global.__rmDisplayScaleCalc(1, 852, 393, 816, 624);
+  out.displayStretch = global.__rmDisplayScaleCalc(2, 852, 393, 816, 624);
+  out.displayOriginal = global.__rmDisplayScaleCalc(3, 852, 393, 816, 624);
+  out.displayApply = global.__rmApplyDisplayScale('test');
+  out.canvasCss = Object.assign({}, canvasFake.style.props);
+  out.pageToCanvasCentre = (global.Graphics &&
+    global.Graphics.pageToCanvasX)
+    ? [global.Graphics.pageToCanvasX(426),
+       global.Graphics.pageToCanvasY(196.5)] : null;
   out.canvasCapDefault = global.__rmCanvasCapScale(816, 624);
   out.canvasCapBig = global.__rmCanvasCapScale(1440, 1008);
   if (withGraphics) {
@@ -802,6 +872,24 @@ Promise.resolve(rOn.fallbackPromise)
             check("ultra-low: map temp 500k, restore 1.2M",
                   ultra["mapTempLimit"] == 500000
                   and ultra["mapRestoredLimit"] == 1200000)
+            # fit: 816x624 into 852x393 -> height-bound
+            check("display fit maximises within window",
+                  on["displayFit"]["h"] == 393
+                  and on["displayFit"]["w"] == 514)
+            check("display fill covers window (crop)",
+                  on["displayFill"]["w"] == 852
+                  and on["displayFill"]["h"] > 393)
+            check("display stretch = window, original = null",
+                  on["displayStretch"] == {"w": 852, "h": 393,
+                      "scaleX": 852 / 816, "scaleY": 393 / 624}
+                  and on["displayOriginal"] is None)
+            check("display apply sets canvas CSS box centred",
+                  on["displayApply"] == "applied 514x393"
+                  and on["canvasCss"].get("width") == "514px"
+                  and on["canvasCss"].get("height") == "393px"
+                  and on["canvasCss"].get("position") == "fixed")
+            check("touch centre maps to logical centre (rect patch)",
+                  on["pageToCanvasCentre"] == [408, 312])
 
 
     # --- Vorbis decodeAudioData polyfill under node, real ogg ---
@@ -963,6 +1051,7 @@ const vorbis = fs.readFileSync(process.argv[2], 'utf8');
 const bootstrap = fs.readFileSync(process.argv[3], 'utf8')
   .replace('\\#(fps ? "true" : "false")', 'false')
   .replace('\\#(resolutionMode)', '0')
+  .replace('\\#(displayScaleMode)', '0')
   .replace('\\#(diag ? "true" : "false")', 'true')
   .replace('\\#(physicalMemoryMB)', '6144')
   .replace('\\#(imageFileCount)', '58000')
@@ -1082,7 +1171,8 @@ eval(bootstrap);
   await new Promise(r => setTimeout(r, 200));
   out.heartbeatState = ctx.state; out.heartbeatReplayed = playCount > 0 && replayCount === 0;
   // Closed context: logged loudly, not silently resumed.
-  ctx.state = 'closed'; fakeNow += 1000;
+  // (fakeNow jumps past the 90s manual-escalation window)
+  ctx.state = 'closed'; fakeNow += 100000;
   global.__rmResumeAudio('manual-menu');
   await new Promise(r => setTimeout(r, 200));
   // Replay skipped is logged when engine has no current Bgm.
@@ -1338,7 +1428,9 @@ eval(bootstrap);
                   and "clear image caches (memory-warning test)" in msgs)
             check("statechange running force-restarts pending BGM",
                   r["statechangeRestarted"]
-                  and "statechange running -> force" in msgs)
+                  and ("statechange running -> force" in msgs
+                       or "statechange running, recovery in "
+                          "flight will restart BGM" in msgs))
             check("audio entry logged unconditionally + manual resets wedged",
                   "audio resume enter #901 reason=manual-menu" in msgs
                   and "manual recovery resetting state" in msgs)
@@ -2206,6 +2298,8 @@ setTimeout(() => {
         if is_boot:
             body = (body.replace('\\#(fps ? "true" : "false")', 'false')
                         .replace('\\#(resolutionMode)', '0')
+                        .replace('\\#(displayScaleMode)', '0')
+  .replace('\\#(displayScaleMode)', '0')
                         .replace('\\#(diag ? "true" : "false")', 'false')
                         .replace('\\#(physicalMemoryMB)', '6144')
                         .replace('\\#(imageFileCount)', '58000')

@@ -15,6 +15,7 @@
 		AA0000000000000000000007 /* VorbisAudioJS.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000009 /* VorbisAudioJS.swift */; };
 		AA0000000000000000000008 /* SaveBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000010 /* SaveBridge.swift */; };
 		AA0000000000000000000009 /* CheatMenuJS.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000011 /* CheatMenuJS.swift */; };
+		AA0000000000000000000010 /* HomeViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000012 /* HomeViewController.swift */; };
 		AA0000000000000000000006 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000007 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -29,6 +30,7 @@
 		BB0000000000000000000009 /* VorbisAudioJS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VorbisAudioJS.swift; sourceTree = "<group>"; };
 		BB0000000000000000000010 /* SaveBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SaveBridge.swift; sourceTree = "<group>"; };
 		BB0000000000000000000011 /* CheatMenuJS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CheatMenuJS.swift; sourceTree = "<group>"; };
+		BB0000000000000000000012 /* HomeViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeViewController.swift; sourceTree = "<group>"; };
 		BB0000000000000000000008 /* RMPlayer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RMPlayer.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -62,6 +64,7 @@
 				BB0000000000000000000009 /* VorbisAudioJS.swift */,
 				BB0000000000000000000010 /* SaveBridge.swift */,
 				BB0000000000000000000011 /* CheatMenuJS.swift */,
+				BB0000000000000000000012 /* HomeViewController.swift */,
 				BB0000000000000000000007 /* Assets.xcassets */,
 				BB0000000000000000000006 /* Info.plist */,
 			);
@@ -153,6 +156,7 @@
 				AA0000000000000000000007 /* VorbisAudioJS.swift in Sources */,
 				AA0000000000000000000008 /* SaveBridge.swift in Sources */,
 				AA0000000000000000000009 /* CheatMenuJS.swift in Sources */,
+				AA0000000000000000000010 /* HomeViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -189,7 +193,7 @@
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_IDENTITY = "";
-				CURRENT_PROJECT_VERSION = 26;
+				CURRENT_PROJECT_VERSION = 27;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RMPlayer/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
@@ -197,7 +201,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.25;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.leslie.rmplayer;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -212,7 +216,7 @@
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_IDENTITY = "";
-				CURRENT_PROJECT_VERSION = 26;
+				CURRENT_PROJECT_VERSION = 27;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RMPlayer/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
@@ -220,7 +224,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.25;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.leslie.rmplayer;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;

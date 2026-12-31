@@ -254,6 +254,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
-        .landscape
+        // Home UI is portrait+landscape; GameViewController
+        // narrows to landscape while a game is shown.
+        .allButUpsideDown
     }
 }

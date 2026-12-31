@@ -25,6 +25,7 @@ final class GameStore {
     private let bookmarkKey = "gameFolderBookmark"
     private let relativeRootKey = "gameRootRelativePath"
     private let displayNameKey = "gameFolderDisplayName"
+    private let recentGamesKey = "recentGamesV1"
 
     /// The picked folder URL while access is being held.
     private(set) var pickedFolderURL: URL?
@@ -54,7 +55,8 @@ final class GameStore {
 
     // MARK: - Save / restore
 
-    func save(pickedFolder: URL, gameRootRelativePath: String) {
+    func save(pickedFolder: URL, gameRootRelativePath: String,
+              engine: String = "") {
         do {
             let data = try pickedFolder.bookmarkData(
                 options: [],
@@ -64,9 +66,101 @@ final class GameStore {
             defaults.set(data, forKey: bookmarkKey)
             defaults.set(gameRootRelativePath, forKey: relativeRootKey)
             defaults.set(pickedFolder.lastPathComponent, forKey: displayNameKey)
+            recordRecent(bookmark: data,
+                         displayName: pickedFolder.lastPathComponent,
+                         relativePath: gameRootRelativePath,
+                         engine: engine)
         } catch {
             NSLog("RMPlayer: bookmark save failed: \(error)")
         }
+    }
+
+    // MARK: - Recent games (v1.26 home "读取" tab)
+    //
+    // Each entry keeps its own security-scoped bookmark +
+    // relative root + display name, so switching games from
+    // the home list re-points the "current game" keys (and
+    // therefore identitySeed / save store) at that game.
+    // Saves stay isolated per game exactly as when the
+    // folder was re-picked manually.
+
+    struct RecentGame {
+        var displayName: String
+        var relativePath: String
+        var engine: String
+        var lastPlayed: Date
+    }
+
+    private func recentEntries() -> [[String: Any]] {
+        UserDefaults.standard.array(
+            forKey: recentGamesKey) as? [[String: Any]] ?? []
+    }
+
+    var recentGames: [RecentGame] {
+        recentEntries().map {
+            RecentGame(
+                displayName: $0["name"] as? String ?? "?",
+                relativePath: $0["rel"] as? String ?? "",
+                engine: $0["engine"] as? String ?? "",
+                lastPlayed: Date(timeIntervalSince1970:
+                    $0["played"] as? Double ?? 0))
+        }
+    }
+
+    private func recordRecent(bookmark: Data, displayName: String,
+                              relativePath: String, engine: String) {
+        var entries = recentEntries().filter {
+            !(($0["name"] as? String) == displayName &&
+              ($0["rel"] as? String) == relativePath)
+        }
+        entries.insert([
+            "bookmark": bookmark,
+            "name": displayName,
+            "rel": relativePath,
+            "engine": engine,
+            "played": Date().timeIntervalSince1970,
+        ], at: 0)
+        if entries.count > 8 {
+            entries = Array(entries.prefix(8))
+        }
+        UserDefaults.standard.set(entries, forKey: recentGamesKey)
+    }
+
+    /// Switch the current game to a recent entry. Resolves
+    /// its bookmark, starts access, re-points the current
+    /// keys, and returns the game root URL (nil if the
+    /// folder is gone / bookmark unresolvable).
+    func activateRecentGame(at index: Int) -> URL? {
+        let entries = recentEntries()
+        guard entries.indices.contains(index),
+              let data = entries[index]["bookmark"] as? Data
+        else { return nil }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data,
+                                 options: [],
+                                 relativeTo: nil,
+                                 bookmarkDataIsStale: &stale) else {
+            return nil
+        }
+        let rel = entries[index]["rel"] as? String ?? ""
+        let name = entries[index]["name"] as? String
+            ?? url.lastPathComponent
+        let engine = entries[index]["engine"] as? String ?? ""
+        var bookmark = data
+        if stale, let fresh = try? url.bookmarkData(
+            options: [], includingResourceValuesForKeys: nil,
+            relativeTo: nil) {
+            bookmark = fresh
+        }
+        beginAccessing(url)
+        let defaults = UserDefaults.standard
+        defaults.set(bookmark, forKey: bookmarkKey)
+        defaults.set(rel, forKey: relativeRootKey)
+        defaults.set(name, forKey: displayNameKey)
+        recordRecent(bookmark: bookmark, displayName: name,
+                     relativePath: rel, engine: engine)
+        if rel.isEmpty { return url }
+        return url.appendingPathComponent(rel, isDirectory: true)
     }
 
     func clearSavedGame() {
