@@ -821,6 +821,64 @@ final class GameViewController: UIViewController,
       var __rmDisplayModeNames = ['fit', 'fill', 'stretch',
                                   'original'];
       var __rmDisplayLogSig = '';
+      // Viewport size sources (v2.1): under
+      // LiveContainer window.innerWidth can report a
+      // smaller guest viewport than the visible area,
+      // leaving the canvas a small block in the
+      // top-left (Leslie v2.0 LC screenshot) while the
+      // signed build is correct. Native sends the real
+      // web-view bounds (CSS px); trust that first,
+      // then visualViewport / documentElement, then
+      // innerWidth. All sources are logged so the next
+      // device log shows which one lied.
+      var __rmNativeViewport = null;
+      window.__rmSetNativeViewport = function(w, h) {
+        if (w > 0 && h > 0) {
+          var changed = !__rmNativeViewport ||
+            Math.abs(__rmNativeViewport.w - w) > 1 ||
+            Math.abs(__rmNativeViewport.h - h) > 1;
+          __rmNativeViewport = { w: w, h: h };
+          if (changed) {
+            __rmDisplayLogSig = '';
+            __rmApplyDisplayScale('native-viewport');
+          }
+        }
+        return __rmNativeViewport;
+      };
+      function __rmViewportSize() {
+        var vv = window.visualViewport;
+        var de = document.documentElement;
+        var src = {
+          inner: [window.innerWidth, window.innerHeight],
+          visual: vv ? [Math.round(vv.width),
+                        Math.round(vv.height)] : null,
+          doc: de ? [de.clientWidth, de.clientHeight]
+                  : null,
+          screen: window.screen
+            ? [window.screen.width, window.screen.height]
+            : null,
+          native: __rmNativeViewport
+            ? [__rmNativeViewport.w, __rmNativeViewport.h]
+            : null
+        };
+        var pick = src.native || src.visual || src.doc ||
+          src.inner;
+        // Cross-check: a source much smaller than the
+        // largest landscape candidate is a guest-window
+        // lie; prefer the largest plausible landscape
+        // size when native is unknown.
+        if (!src.native) {
+          [src.inner, src.visual, src.doc].forEach(
+            function(c) {
+              if (c && c[0] > c[1] && pick &&
+                  c[0] * c[1] > pick[0] * pick[1] * 1.2) {
+                pick = c;
+              }
+            });
+        }
+        return { w: pick[0], h: pick[1], src: src };
+      }
+      window.__rmViewportSize = __rmViewportSize;
       var __rmOrigPageToCanvas = null;
       function __rmGameCanvas() {
         try {
@@ -885,7 +943,8 @@ final class GameViewController: UIViewController,
           var g = window.Graphics || {};
           var gw = g.width || g._width || canvas.width;
           var gh = g.height || g._height || canvas.height;
-          var vw = window.innerWidth, vh = window.innerHeight;
+          var vp = __rmViewportSize();
+          var vw = vp.w, vh = vp.h;
           var mode = __rmDisplayScaleMode;
           var st = canvas.style;
           if (mode === 3) {
@@ -900,7 +959,8 @@ final class GameViewController: UIViewController,
             if (sig3 !== __rmDisplayLogSig) {
               __rmDisplayLogSig = sig3;
               __rmDiagLog('display: mode=original window=' +
-                vw + 'x' + vh + ' dpr=' +
+                vw + 'x' + vh + ' src=' +
+                JSON.stringify(vp.src) + ' dpr=' +
                 window.devicePixelRatio + ' logical=' +
                 gw + 'x' + gh + ' backing=' + canvas.width +
                 'x' + canvas.height + ' reason=' + reason);
@@ -931,7 +991,8 @@ final class GameViewController: UIViewController,
             __rmDisplayLogSig = sig;
             __rmDiagLog('display: mode=' +
               __rmDisplayModeNames[mode] + ' window=' + vw +
-              'x' + vh + ' dpr=' + window.devicePixelRatio +
+              'x' + vh + ' src=' + JSON.stringify(vp.src) +
+              ' dpr=' + window.devicePixelRatio +
               ' logical=' + gw + 'x' + gh + ' backing=' +
               canvas.width + 'x' + canvas.height + ' css=' +
               calc.w + 'x' + calc.h + ' scale=' +
@@ -963,14 +1024,22 @@ final class GameViewController: UIViewController,
           var c = __rmGameCanvas();
           if (!c) return;
           var g = window.Graphics || {};
+          var vp = __rmViewportSize();
           var calc = __rmDisplayScaleCalc(
-            __rmDisplayScaleMode, window.innerWidth,
-            window.innerHeight, g.width || c.width,
-            g.height || c.height);
+            __rmDisplayScaleMode, vp.w, vp.h,
+            g.width || c.width, g.height || c.height);
           if (!calc) return;
           var r = c.getBoundingClientRect();
+          // Size AND centre drift: LC left the canvas
+          // correctly sized for a wrong viewport but
+          // parked in the top-left; size-only checks
+          // never re-asserted position.
+          var cx = r.left + r.width / 2;
+          var cy = r.top + r.height / 2;
           if (Math.abs(r.width - calc.w) > 2 ||
-              Math.abs(r.height - calc.h) > 2) {
+              Math.abs(r.height - calc.h) > 2 ||
+              Math.abs(cx - vp.w / 2) > 4 ||
+              Math.abs(cy - vp.h / 2) > 4) {
             __rmApplyDisplayScale('keeper');
           }
         } catch (e) {}
@@ -1017,6 +1086,8 @@ final class GameViewController: UIViewController,
       var __rmBootAt = Date.now();
       var __rmWasHidden = false;
       var __rmRecoveryGen = 0;
+      var __rmLastManualSeq = null;
+      var __rmLastManualRecoveryAt = 0;
       var __rmRecoveryActive = false;
       var __rmRecoveryStartedAt = 0;
       function __rmDiagLog(msg, level) {
@@ -1053,7 +1124,6 @@ final class GameViewController: UIViewController,
       // native prompts a reload (back to title, saves kept)
       // instead of silently looping recovery forever.
       var __rmHardResetTried = false;
-      var __rmLastManualRecoveryAt = 0;
       function __rmNotifyNativeAudio(payload) {
         try {
           if (window.webkit && window.webkit.messageHandlers &&
@@ -1145,8 +1215,13 @@ final class GameViewController: UIViewController,
           }
           __rmDiagLog('audio: force restart BGM name=' + bgm.name +
             ' why=' + why);
-          if (typeof am.stopBgm === 'function') am.stopBgm();
-          am.playBgm(bgm);
+          window.__rmFallbackStarting = true;
+          try {
+            if (typeof am.stopBgm === 'function') am.stopBgm();
+            am.playBgm(bgm);
+          } finally {
+            window.__rmFallbackStarting = false;
+          }
           __rmDiagLog('audio: force restart issued name=' + bgm.name);
           // New buffer is created async; re-check its gain once
           // it exists (plugin may zero it on creation).
@@ -1168,8 +1243,13 @@ final class GameViewController: UIViewController,
           for (var k in am._currentBgs) bgs[k] = am._currentBgs[k];
           __rmDiagLog('audio: force restart BGS name=' + bgs.name +
             ' why=' + why);
-          if (typeof am.stopBgs === 'function') am.stopBgs();
-          am.playBgs(bgs);
+          window.__rmFallbackStarting = true;
+          try {
+            if (typeof am.stopBgs === 'function') am.stopBgs();
+            am.playBgs(bgs);
+          } finally {
+            window.__rmFallbackStarting = false;
+          }
           return true;
         } catch (e) {
           __rmDiagLog('audio: force restart BGS FAIL ' + e, 'error');
@@ -1188,72 +1268,193 @@ final class GameViewController: UIViewController,
       // routing is eating the signal; then a shell-owned player
       // decodes the current BGM itself and plays it straight to
       // destination, bypassing the plugin chain entirely.
-      var __rmFallbackBgm = null;
-      function __rmStopFallbackBgm(why) {
-        if (!__rmFallbackBgm) return;
-        try { __rmFallbackBgm.source.stop(); } catch (e) {}
-        try { __rmFallbackBgm.source.disconnect(); } catch (e) {}
-        __rmDiagLog('audio: fallback BGM stopped (' + why + ')');
-        __rmFallbackBgm = null;
+      // Fallback player (v2.1 rewrite). v2.0 device
+      // log: fallback started but fetch('.../Title_
+      // music.m4a') 404'd -- fetch() to the custom
+      // scheme does not go through the scheme
+      // handler's extension fallback the way XHR does,
+      // and only .m4a was tried while the game ships
+      // .ogg. Now: XHR (same route the engine uses),
+      // extensions tried in order incl. encrypted
+      // variants decrypted via the engine Decrypter,
+      // ogg decoded by the Vorbis WASM hook, loop +
+      // volume following the game, BGS covered too,
+      // and track change/stop synced via AudioManager
+      // hooks below.
+      var __rmFallback = { bgm: null, bgs: null };
+      var __rmFallbackExts = ['ogg', 'm4a', 'mp3', 'wav',
+        'rpgmvo', 'rpgmvm', 'ogg_', 'm4a_'];
+      window.__rmFallbackExts = __rmFallbackExts;
+      function __rmFallbackVolume(kind, track) {
+        try {
+          var am = window.AudioManager || {};
+          var master = kind === 'bgs'
+            ? am._bgsVolume : am._bgmVolume;
+          var v = ((track && track.volume) || 90) / 100;
+          if (typeof master === 'number') v *= master / 100;
+          return Math.min(Math.max(v, 0), 1);
+        } catch (e) { return 0.9; }
       }
-      window.__rmStartFallbackBgm = function(bgm) {
-        // v1.26: play through a FRESH AudioContext, not
-        // the engine's. Device evidence: the engine
-        // context can report running with signal at its
-        // master gain while its destination route is dead
-        // (inaudible). A context created after the
-        // foreground hand-back gets a new destination
-        // route; the decode hook lives on the prototype,
-        // so ogg decoding works here too.
+      function __rmStopFallback(kind, why) {
+        var f = __rmFallback[kind];
+        if (!f) return;
+        try { f.source.stop(); } catch (e) {}
+        try { f.source.disconnect(); } catch (e) {}
+        __rmDiagLog('audio: fallback ' + kind +
+          ' stopped (' + why + ') name=' + f.name);
+        __rmFallback[kind] = null;
+      }
+      function __rmStopFallbackBgm(why) {
+        __rmStopFallback('bgm', why);
+      }
+      function __rmFetchArrayBuffer(url) {
+        return new Promise(function(resolve, reject) {
+          var xhr = new XMLHttpRequest();
+          xhr.open('GET', url, true);
+          xhr.responseType = 'arraybuffer';
+          xhr.onload = function() {
+            if (xhr.status >= 200 && xhr.status < 300 &&
+                xhr.response &&
+                xhr.response.byteLength > 0) {
+              resolve(xhr.response);
+            } else {
+              reject(new Error('HTTP ' + xhr.status));
+            }
+          };
+          xhr.onerror = function() {
+            reject(new Error('XHR error'));
+          };
+          xhr.send();
+        });
+      }
+      function __rmDecryptIfNeeded(ext, data) {
+        var enc = ext === 'rpgmvo' || ext === 'rpgmvm' ||
+          ext === 'ogg_' || ext === 'm4a_';
+        if (!enc) return data;
+        var d = window.Decrypter;
+        if (d && typeof d.decryptArrayBuffer ===
+            'function') {
+          return d.decryptArrayBuffer(data);
+        }
+        throw new Error('encrypted ' + ext +
+          ' but no Decrypter');
+      }
+      function __rmStartFallback(kind, track) {
+        if (!track || !track.name) {
+          __rmDiagLog('audio: fallback ' + kind +
+            ' unavailable (no track name)', 'error');
+          return Promise.resolve(false);
+        }
         var ctx = null;
         try {
           var Ctor = window.AudioContext ||
             window.webkitAudioContext;
           if (Ctor) ctx = new Ctor();
         } catch (e) {
-          __rmDiagLog('audio: fallback fresh context FAIL ' +
-            e + ', reusing engine context', 'warn');
+          __rmDiagLog('audio: fallback fresh context ' +
+            'FAIL ' + e + ', reusing engine context',
+            'warn');
         }
         if (!ctx) ctx = __rmCollectContexts()[0];
-        if (!ctx || !bgm || !bgm.name) {
-          __rmDiagLog('audio: fallback BGM unavailable ' +
-            '(no ctx/name)', 'error');
+        if (!ctx) {
+          __rmDiagLog('audio: fallback ' + kind +
+            ' unavailable (no ctx)', 'error');
           return Promise.resolve(false);
         }
         if (ctx.state !== 'running' && ctx.resume) {
           ctx.resume();
         }
-        var url = 'audio/bgm/' + encodeURIComponent(bgm.name) +
-          '.m4a';
-        __rmDiagLog('audio: fallback BGM fetching ' + url);
-        return fetch(url).then(function(r) {
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          return r.arrayBuffer();
-        }).then(function(data) {
-          return ctx.decodeAudioData(data);
-        }).then(function(buffer) {
-          __rmStopFallbackBgm('restart');
-          var src = ctx.createBufferSource();
-          src.buffer = buffer;
-          src.loop = true;
-          var gain = ctx.createGain();
-          gain.gain.value = 0.9;
-          src.connect(gain);
-          gain.connect(ctx.destination);
-          src.start(0);
-          __rmFallbackBgm = { source: src, gain: gain,
-                              name: bgm.name, ctx: ctx };
-          __rmDiagLog('audio: fallback BGM playing name=' +
-            bgm.name + ' (fresh context, direct to ' +
-            'destination) state=' + ctx.state);
-          __rmNotifyNativeAudio({ type: 'audio-ok',
-            via: 'fallback-fresh-context' });
-          return true;
-        }).catch(function(e) {
-          __rmDiagLog('audio: fallback BGM FAIL ' + e, 'error');
-          return false;
-        });
+        var dir = kind === 'bgs' ? 'audio/bgs/'
+                                 : 'audio/bgm/';
+        var base = dir + encodeURIComponent(track.name);
+        var tried = [];
+        function attempt(i) {
+          if (i >= __rmFallbackExts.length) {
+            __rmDiagLog('audio: fallback ' + kind +
+              ' FAIL all extensions tried=' +
+              tried.join(',') + ' name=' + track.name,
+              'error');
+            return Promise.resolve(false);
+          }
+          var ext = __rmFallbackExts[i];
+          tried.push(ext);
+          return __rmFetchArrayBuffer(base + '.' + ext)
+            .then(function(data) {
+              return ctx.decodeAudioData(
+                __rmDecryptIfNeeded(ext, data));
+            })
+            .then(function(buffer) {
+              __rmStopFallback(kind, 'restart');
+              var src = ctx.createBufferSource();
+              src.buffer = buffer;
+              src.loop = true;
+              var gain = ctx.createGain();
+              gain.gain.value =
+                __rmFallbackVolume(kind, track);
+              src.connect(gain);
+              gain.connect(ctx.destination);
+              src.start(0);
+              __rmFallback[kind] = {
+                source: src, gain: gain, ctx: ctx,
+                name: track.name, ext: ext,
+                volume: track.volume };
+              __rmDiagLog('audio: fallback ' + kind +
+                ' playing name=' + track.name +
+                ' ext=' + ext + ' loop=true gain=' +
+                gain.gain.value.toFixed(2) +
+                ' tried=' + tried.join(',') +
+                ' state=' + ctx.state);
+              __rmNotifyNativeAudio({ type: 'audio-ok',
+                via: 'fallback-' + kind });
+              return true;
+            })
+            .catch(function(e) {
+              // 404s are expected while probing
+              // extensions: one aggregated line at the
+              // end, not one error per miss.
+              return attempt(i + 1);
+            });
+        }
+        return attempt(0);
+      }
+      window.__rmStartFallbackBgm = function(bgm) {
+        return __rmStartFallback('bgm', bgm)
+          .then(function(ok) {
+            // BGS rides along: same dead destination
+            // route silences it too.
+            try {
+              var am = window.AudioManager;
+              if (ok && am && am._currentBgs &&
+                  am._currentBgs.name &&
+                  !__rmFallback.bgs) {
+                __rmStartFallback('bgs', am._currentBgs);
+              }
+            } catch (e) {}
+            return ok;
+          });
       };
+      window.__rmFallbackState = function() {
+        return {
+          bgm: __rmFallback.bgm
+            ? __rmFallback.bgm.name : null,
+          bgs: __rmFallback.bgs
+            ? __rmFallback.bgs.name : null };
+      };
+      // Keep fallback gain following game volume
+      // changes (options menu) while it is in charge.
+      setInterval(function() {
+        try {
+          var am = window.AudioManager || {};
+          ['bgm', 'bgs'].forEach(function(kind) {
+            var f = __rmFallback[kind];
+            if (!f) return;
+            var cur = kind === 'bgs' ? am._currentBgs
+                                     : am._currentBgm;
+            f.gain.gain.value = __rmFallbackVolume(
+              kind, cur || f);
+          });
+        } catch (e) {}
+      }, 1000);
       function __rmSampleOutputPeak(done, tapNode, label) {
         var master = tapNode || (window.WebAudio &&
           WebAudio._masterGainNode);
@@ -1350,6 +1551,12 @@ final class GameViewController: UIViewController,
               __rmSampleOutputPeak(function(peak) {
                 if (peak !== null && peak >= 0.001) {
                   __rmHardResetTried = false;
+                  if (__rmFallback.bgm || __rmFallback.bgs) {
+                    __rmStopFallback('bgm',
+                      'engine audible again');
+                    __rmStopFallback('bgs',
+                      'engine audible again');
+                  }
                   __rmDiagLog('audio: output signal present ' +
                     'at master gain (peak=' +
                     peak.toFixed(4) + ', pre-destination; ' +
@@ -1388,7 +1595,7 @@ final class GameViewController: UIViewController,
                   }, 800);
                   return;
                 }
-                if (stage !== 'fallback' && !__rmFallbackBgm) {
+                if (stage !== 'fallback' && !__rmFallback.bgm) {
                   __rmDiagLog('audio: still silent after ' +
                     'hard reset; starting fallback player',
                     'error');
@@ -1402,7 +1609,7 @@ final class GameViewController: UIViewController,
                   am._currentBgm = bgmCopy;
                   window.__rmStartFallbackBgm(bgmCopy)
                     .then(function(ok) {
-                      if (!ok || !__rmFallbackBgm) return;
+                      if (!ok || !__rmFallback.bgm) return;
                       __rmSampleOutputPeak(function(fpeak) {
                         if (fpeak === null || fpeak < 0.001) {
                           __rmDiagLog('audio: fallback also ' +
@@ -1419,7 +1626,7 @@ final class GameViewController: UIViewController,
                             fpeak.toFixed(4) + '); if still ' +
                             'inaudible check system volume');
                         }
-                      }, __rmFallbackBgm.gain, 'fallback');
+                      }, __rmFallback.bgm.gain, 'fallback');
                     });
                   return;
                 }
@@ -1447,38 +1654,78 @@ final class GameViewController: UIViewController,
         }, delay);
       }
 
-      // Engine starting a BGM itself supersedes the fallback
-      // player (avoid double audio on track change).
+      // Fallback sync (v2.1): while the fallback
+      // player is in charge, engine track changes and
+      // stops must move the fallback too -- otherwise
+      // the old track loops over the new scene, or
+      // keeps playing after the game stops BGM. Same
+      // name (recovery force-restart) is ignored.
       var __rmPlayBgmHooked = false;
       setInterval(function() {
         try {
           var am = window.AudioManager;
-          if (am && typeof am.playBgm === 'function' &&
-              !am.playBgm.__rmFallbackWrapped) {
-            var origPlay = am.playBgm;
-            var wrappedPlay = function(bgm, pos) {
-              if (__rmFallbackBgm &&
-                  (!bgm || bgm.name !== __rmFallbackBgm.name)) {
-                __rmStopFallbackBgm('engine playBgm ' +
-                  (bgm && bgm.name));
+          if (!am) return;
+          [['playBgm', 'bgm'], ['playBgs', 'bgs']]
+            .forEach(function(pair) {
+              var fn = pair[0], kind = pair[1];
+              if (typeof am[fn] === 'function' &&
+                  !am[fn].__rmFallbackWrapped) {
+                var orig = am[fn];
+                var wrapped = function(track, pos) {
+                  var f = __rmFallback[kind];
+                  if (f && track && track.name &&
+                      track.name !== f.name) {
+                    __rmDiagLog('audio: fallback ' + kind +
+                      ' sync track change ' + f.name +
+                      ' -> ' + track.name);
+                    __rmStartFallback(kind, track);
+                  } else if (f && (!track ||
+                      !track.name)) {
+                    __rmStopFallback(kind,
+                      'engine ' + fn + ' empty');
+                  }
+                  return orig.apply(this, arguments);
+                };
+                wrapped.__rmWrapped = true;
+                wrapped.__rmFallbackWrapped = true;
+                if (orig.__rmEmptyNameGuarded) {
+                  wrapped.__rmEmptyNameGuarded = true;
+                }
+                am[fn] = wrapped;
+                if (!__rmPlayBgmHooked) {
+                  __rmPlayBgmHooked = true;
+                  __rmDiagLog('audio: hooked ' +
+                    'AudioManager.playBgm/playBgs/stop* ' +
+                    '(fallback sync)');
+                }
               }
-              return origPlay.apply(this, arguments);
-            };
-            wrappedPlay.__rmWrapped = true;
-            wrappedPlay.__rmFallbackWrapped = true;
-            // Preserve the empty-name guard marker (compat shim
-            // below) so its poll does not wrap us again and the
-            // two wrappers stack alternately every second.
-            if (origPlay.__rmEmptyNameGuarded) {
-              wrappedPlay.__rmEmptyNameGuarded = true;
-            }
-            am.playBgm = wrappedPlay;
-            if (!__rmPlayBgmHooked) {
-              __rmPlayBgmHooked = true;
-              __rmDiagLog('audio: hooked AudioManager.playBgm ' +
-                '(fallback supersede)');
-            }
-          }
+            });
+          [['stopBgm', 'bgm'], ['stopBgs', 'bgs']]
+            .forEach(function(pair) {
+              var fn = pair[0], kind = pair[1];
+              if (typeof am[fn] === 'function' &&
+                  !am[fn].__rmFallbackWrapped) {
+                var origStop = am[fn];
+                var wrappedStop = function() {
+                  // Recovery stops the engine right
+                  // before starting the fallback; that
+                  // stop must not kill a fallback that
+                  // is not running yet (it is null then)
+                  // and same-track restarts re-enter via
+                  // playBgm. A stop while fallback plays
+                  // is a real game stop: sync it.
+                  if (__rmFallback[kind] &&
+                      !window.__rmFallbackStarting) {
+                    __rmStopFallback(kind,
+                      'engine ' + fn);
+                  }
+                  return origStop.apply(this, arguments);
+                };
+                wrappedStop.__rmWrapped = true;
+                wrappedStop.__rmFallbackWrapped = true;
+                am[fn] = wrappedStop;
+              }
+            });
         } catch (e) {}
       }, 1000);
       function __rmScheduleReplay(gen, hadResumeFailure) {
@@ -1691,7 +1938,21 @@ final class GameViewController: UIViewController,
             ? (Date.now() - __rmRecoveryStartedAt) : 0) +
           ' needsReplay=' + __rmAudioNeedsReplay);
         var manual = String(reason).indexOf('manual') === 0;
+        if (manual && seq &&
+            seq === __rmLastManualSeq) {
+          // Native sends nudge 1 + nudge 2 with the
+          // SAME sequence ~1s apart. v2.0 counted both
+          // as manual presses, so the escalation timer
+          // kept resetting and the user's real second
+          // press never prompted (device log: manual
+          // #12 twice, 1s apart, same chain).
+          __rmDiagLog('audio: manual nudge duplicate ' +
+            'seq=' + seq + ' ignored');
+          return 'ack #' + seq + ' ' + reason +
+            ' skipped-duplicate-nudge';
+        }
         if (manual) {
+          __rmLastManualSeq = seq || null;
           __rmHardResetTried = false;
           // v1.26 escalation: the analyser tap measures
           // signal BEFORE the destination, so peak>0
@@ -1706,7 +1967,7 @@ final class GameViewController: UIViewController,
           var nowMs = Date.now();
           var sinceManual = nowMs - __rmLastManualRecoveryAt;
           __rmLastManualRecoveryAt = nowMs;
-          if (sinceManual < 90000 && sinceManual > 3000) {
+          if (sinceManual < 90000 && sinceManual > 0) {
             var amNow = window.AudioManager;
             var bgmName = (amNow && amNow._currentBgm &&
               amNow._currentBgm.name) || '?';
@@ -2811,8 +3072,16 @@ final class GameViewController: UIViewController,
           __rmDiagLog('virtual key dispatch FAIL ' + err, 'error');
         }
         var inputState = 'no-Input';
+        // Custom keyboard buttons (v2.1): Input._onKeyDown
+        // maps keyCode via keyMapper itself; only set
+        // _latestButton for names the engine knows, or
+        // a custom 'custom-KeyA' would poison isTriggered
+        // polling for real buttons.
+        var knownLatest = ['ok', 'cancel', 'escape',
+          'menu', 'shift', 'up', 'down', 'left', 'right'];
         var latest = (name === 'menu' || name === 'escape' ||
-                      name === 'cancel') ? 'escape' : name;
+                      name === 'cancel') ? 'escape'
+          : (knownLatest.indexOf(name) >= 0 ? name : null);
         try {
           if (window.Input && name) {
             var ev = { keyCode: k[2], which: k[2],
@@ -2837,9 +3106,9 @@ final class GameViewController: UIViewController,
               });
             }
             if (down) {
-              Input._latestButton = latest;
+              if (latest) Input._latestButton = latest;
               Input._pressedTime = Date.now();
-            } else {
+            } else if (latest) {
               // Keep _latestButton past the next frame: the
               // scene polls isTriggered once per frame and a
               // same-tick keyup erased it before any poll.
@@ -3321,6 +3590,9 @@ final class GameViewController: UIViewController,
         homeController.view.isHidden = true
         webView.isHidden = false
         menuButton.isHidden = false
+        layoutMenuButton()
+        lastSentViewport = .zero
+        sendNativeViewportSize()
         virtualKeysView.isHidden = !virtualKeysEnabled
         view.bringSubviewToFront(virtualKeysView)
         view.bringSubviewToFront(menuButton)
@@ -3422,8 +3694,8 @@ final class GameViewController: UIViewController,
     }
 
     func applyVirtualKeysSetting() {
-        virtualKeysView.applySettings(
-            VirtualKeySettings.load())
+        virtualKeysView.applyLayout(
+            VirtualKeyLayout.load())
         virtualKeysView.isHidden =
             homeVisible || !virtualKeysEnabled
         updateNativeOverlayVisibility()
@@ -3794,22 +4066,119 @@ final class GameViewController: UIViewController,
         view.addSubview(menuButton)
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        layoutNativeOverlays()
-        if menuButton.frame.origin == .zero {
-            let safe = view.safeAreaInsets
-            menuButton.center = CGPoint(
+    /// Menu button position (v2.1): relative centre
+    /// (0-1) persisted across launches; nil = anchored
+    /// to the top-right safe area. v2.0 positioned it
+    /// once at first layout -- which happens in
+    /// portrait on the home UI -- and never again, so
+    /// after rotating to landscape it sat mid-screen
+    /// (Leslie device screenshot 2026-12-31).
+    private var menuButtonRel: CGPoint? {
+        get {
+            let d = UserDefaults.standard
+            guard let x = d.object(forKey: "menuBtnRelX")
+                    as? Double,
+                  let y = d.object(forKey: "menuBtnRelY")
+                    as? Double else { return nil }
+            return CGPoint(x: x, y: y)
+        }
+        set {
+            let d = UserDefaults.standard
+            if let v = newValue {
+                d.set(Double(v.x), forKey: "menuBtnRelX")
+                d.set(Double(v.y), forKey: "menuBtnRelY")
+            } else {
+                d.removeObject(forKey: "menuBtnRelX")
+                d.removeObject(forKey: "menuBtnRelY")
+            }
+        }
+    }
+
+    /// Pure clamp: centre kept inside bounds minus
+    /// safe-area insets and half the button. Mirrored
+    /// in Tests/test_logic.py.
+    static func clampMenuCenter(_ c: CGPoint,
+                                bounds: CGRect,
+                                safe: UIEdgeInsets)
+        -> CGPoint {
+        let half: CGFloat = 18
+        let minX = safe.left + half
+        let maxX = max(minX, bounds.width - safe.right - half)
+        let minY = safe.top + half
+        let maxY = max(minY,
+                       bounds.height - safe.bottom - half)
+        return CGPoint(x: min(max(c.x, minX), maxX),
+                       y: min(max(c.y, minY), maxY))
+    }
+
+    func layoutMenuButton() {
+        guard menuButton != nil, view.bounds.width > 0,
+              view.bounds.height > 0 else { return }
+        let safe = view.safeAreaInsets
+        let desired: CGPoint
+        if let rel = menuButtonRel {
+            desired = CGPoint(
+                x: rel.x * view.bounds.width,
+                y: rel.y * view.bounds.height)
+        } else {
+            desired = CGPoint(
                 x: view.bounds.width - safe.right - 30,
                 y: safe.top + 30)
         }
+        menuButton.center = Self.clampMenuCenter(
+            desired, bounds: view.bounds, safe: safe)
+    }
+
+    func resetMenuButtonPosition() {
+        menuButtonRel = nil
+        layoutMenuButton()
+        recordNativeDiagnostic(
+            "menu button position reset to top-right")
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        layoutNativeOverlays()
+        layoutMenuButton()
+        sendNativeViewportSize()
+    }
+
+    /// Tell the page the real web-view size in CSS px.
+    /// Under LiveContainer window.innerWidth can report
+    /// a smaller guest viewport than the visible area
+    /// (canvas stuck in the top-left, v2.0 screenshot),
+    /// so the display scaler trusts this native size
+    /// over JS-reported ones.
+    private var lastSentViewport: CGSize = .zero
+    private func sendNativeViewportSize() {
+        guard webView != nil, pageLoaded else { return }
+        let size = webView.bounds.size
+        guard size.width > 0, size.height > 0,
+              abs(size.width - lastSentViewport.width) > 1 ||
+              abs(size.height - lastSentViewport.height) > 1
+        else { return }
+        lastSentViewport = size
+        webView.evaluateJavaScript(
+            "window.__rmSetNativeViewport && " +
+            "window.__rmSetNativeViewport(" +
+            "\(Int(size.width.rounded()))," +
+            "\(Int(size.height.rounded())));",
+            completionHandler: nil)
     }
 
     @objc private func dragMenu(_ gesture: UIPanGestureRecognizer) {
         let translation = gesture.translation(in: view)
-        menuButton.center = CGPoint(x: menuButton.center.x + translation.x,
-                                    y: menuButton.center.y + translation.y)
+        menuButton.center = Self.clampMenuCenter(
+            CGPoint(x: menuButton.center.x + translation.x,
+                    y: menuButton.center.y + translation.y),
+            bounds: view.bounds, safe: view.safeAreaInsets)
         gesture.setTranslation(.zero, in: view)
+        if gesture.state == .ended ||
+            gesture.state == .cancelled {
+            menuButtonRel = CGPoint(
+                x: menuButton.center.x / view.bounds.width,
+                y: menuButton.center.y / view.bounds.height)
+        }
     }
 
     /// In-game menu (v1.26): only essentials. All
@@ -4658,8 +5027,13 @@ final class GameViewController: UIViewController,
     private func injectVirtualKey(type: String, key: String,
                                   code: String, keyCode: Int,
                                   name: String) {
+            func esc(_ v: String) -> String {
+                v.replacingOccurrences(of: "\\", with: "\\\\")
+                 .replacingOccurrences(of: "'", with: "\\'")
+            }
             let js = "(window.__rmKey ? window.__rmKey(" +
-                "'\(type)','\(key)','\(code)',\(keyCode),'\(name)') " +
+                "'\(esc(type))','\(esc(key))','\(esc(code))'," +
+                "\(keyCode),'\(esc(name))') " +
                 ": 'missing __rmKey');"
         webView.evaluateJavaScript(js) {
                 [weak self] result, error in
@@ -4767,20 +5141,22 @@ final class GameViewController: UIViewController,
 
 // MARK: - Virtual keys overlay
 
-/// Customisable virtual-key layout (v1.26), persisted in
-/// UserDefaults. Defaults reproduce the v1.25 layout.
+/// Customisable virtual-key layout. v1.26 settings
+/// (size/opacity/spacing/margin/left-handed/visibility)
+/// are kept as the migration source for the v2.1 free
+/// layout; new installs get the same default arrangement.
 struct VirtualKeySettings {
-    var size: Double = 58        // button edge, pt
-    var opacity: Double = 0.30   // background alpha
-    var spacing: Double = 6      // gap between buttons
-    var margin: Double = 14      // distance from safe area
-    var leftHanded: Bool = false // swap dpad / actions
+    var size: Double = 58
+    var opacity: Double = 0.30
+    var spacing: Double = 6
+    var margin: Double = 14
+    var leftHanded: Bool = false
     var showDirection: Bool = true
     var showConfirm: Bool = true
     var showCancel: Bool = true
     var showMenu: Bool = true
     var showShift: Bool = true
-    var iconLabels: Bool = false // ✓/✕/☰/» instead of text
+    var iconLabels: Bool = false
 
     static func load() -> VirtualKeySettings {
         let d = UserDefaults.standard
@@ -4827,159 +5203,420 @@ struct VirtualKeySettings {
 
     static func reset() {
         VirtualKeySettings().save()
+        VirtualKeyLayout.resetToDefault()
     }
+}
+
+/// One freely-placed virtual button (v2.1). Centre is
+/// stored relative (0-1) so the layout survives
+/// rotation and different screen sizes; size is pt.
+struct VirtualButtonItem: Codable, Equatable {
+    var id: String
+    var label: String
+    var key: String
+    var code: String
+    var keyCode: Int
+    /// MV/MZ Input state name for built-ins ("ok",
+    /// "up", ...); "custom-<id>" for added keyboard
+    /// buttons so timers/state never collide.
+    var name: String
+    var x: Double
+    var y: Double
+    var size: Double
+    var opacity: Double
+
+    func clamped() -> VirtualButtonItem {
+        var v = self
+        v.x = min(max(v.x, 0.02), 0.98)
+        v.y = min(max(v.y, 0.03), 0.97)
+        v.size = min(max(v.size, 32), 110)
+        v.opacity = min(max(v.opacity, 0.08), 0.9)
+        return v
+    }
+}
+
+enum VirtualKeyLayout {
+    private static let defaultsKey = "vkLayoutV2"
+    /// Reference landscape size the default/migrated
+    /// positions are computed against.
+    static let refW: Double = 852
+    static let refH: Double = 393
+
+    static func load() -> [VirtualButtonItem] {
+        if let data = UserDefaults.standard.data(
+                forKey: defaultsKey),
+           let items = try? JSONDecoder().decode(
+                [VirtualButtonItem].self, from: data),
+           !items.isEmpty {
+            return items.map { $0.clamped() }
+        }
+        // First v2.1 launch: migrate v1.26 settings so
+        // size/opacity/handedness/visibility survive.
+        let migrated = defaultItems(
+            settings: VirtualKeySettings.load())
+        save(migrated)
+        return migrated
+    }
+
+    static func save(_ items: [VirtualButtonItem]) {
+        if let data = try? JSONEncoder().encode(
+                items.map { $0.clamped() }) {
+            UserDefaults.standard.set(data,
+                                      forKey: defaultsKey)
+        }
+    }
+
+    static func resetToDefault() {
+        save(defaultItems(settings: VirtualKeySettings()))
+    }
+
+    static func defaultItems(
+        settings s: VirtualKeySettings
+    ) -> [VirtualButtonItem] {
+        let size = s.size
+        let gap = s.spacing
+        let margin = s.margin
+        func rel(_ cx: Double, _ cy: Double)
+            -> (Double, Double) {
+            (cx / refW, cy / refH)
+        }
+        var items: [VirtualButtonItem] = []
+        func add(_ id: String, _ label: String,
+                 _ icon: String, _ key: String,
+                 _ code: String, _ keyCode: Int,
+                 _ name: String,
+                 _ cx: Double, _ cy: Double) {
+            let (x, y) = rel(cx, cy)
+            items.append(VirtualButtonItem(
+                id: id,
+                label: s.iconLabels ? icon : label,
+                key: key, code: code, keyCode: keyCode,
+                name: name, x: x, y: y,
+                size: size, opacity: s.opacity))
+        }
+        // D-pad block: 3 wide, 2 tall, bottom corner.
+        let dpadW = size * 3 + gap * 2
+        let dpadX = s.leftHanded
+            ? refW - margin - dpadW : margin
+        let bottomY = refH - margin - size / 2
+        let upY = bottomY - size - gap
+        if s.showDirection {
+            add("up", "↑", "↑", "ArrowUp", "ArrowUp",
+                38, "up",
+                dpadX + size + gap + size / 2, upY)
+            add("left", "←", "←", "ArrowLeft",
+                "ArrowLeft", 37, "left",
+                dpadX + size / 2, bottomY)
+            add("down", "↓", "↓", "ArrowDown",
+                "ArrowDown", 40, "down",
+                dpadX + size + gap + size / 2, bottomY)
+            add("right", "→", "→", "ArrowRight",
+                "ArrowRight", 39, "right",
+                dpadX + size * 2 + gap * 2 + size / 2,
+                bottomY)
+        }
+        var actions: [(String, String, String, String,
+                       String, Int, String)] = []
+        if s.showMenu {
+            actions.append(("menu", "菜单", "☰", "Escape",
+                            "Escape", 27, "escape"))
+        }
+        if s.showShift {
+            actions.append(("shift", "冲刺", "»", "Shift",
+                            "ShiftLeft", 16, "shift"))
+        }
+        if s.showCancel {
+            actions.append(("cancel", "取消", "✕",
+                            "Escape", "Escape", 27,
+                            "cancel"))
+        }
+        if s.showConfirm {
+            actions.append(("ok", "确定", "✓", "Enter",
+                            "Enter", 13, "ok"))
+        }
+        if !actions.isEmpty {
+            let totalW = Double(actions.count) * size
+                + Double(actions.count - 1) * gap
+            var ax = s.leftHanded
+                ? margin : refW - margin - totalW
+            for a in actions {
+                add(a.0, a.1, a.2, a.3, a.4, a.5, a.6,
+                    ax + size / 2, bottomY)
+                ax += size + gap
+            }
+        }
+        return items
+    }
+}
+
+/// PC-keyboard catalogue for adding arbitrary buttons.
+struct KeyboardKeySpec {
+    var label: String
+    var key: String
+    var code: String
+    var keyCode: Int
+}
+
+enum KeyboardCatalog {
+    static let sections: [(title: String,
+                           keys: [KeyboardKeySpec])] = {
+        var letters: [KeyboardKeySpec] = []
+        for (i, ch) in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            .enumerated() {
+            letters.append(KeyboardKeySpec(
+                label: String(ch),
+                key: String(ch).lowercased(),
+                code: "Key\(ch)", keyCode: 65 + i))
+        }
+        var digits: [KeyboardKeySpec] = []
+        for n in 1...9 {
+            digits.append(KeyboardKeySpec(
+                label: "\(n)", key: "\(n)",
+                code: "Digit\(n)", keyCode: 48 + n))
+        }
+        digits.append(KeyboardKeySpec(
+            label: "0", key: "0", code: "Digit0",
+            keyCode: 48))
+        var fkeys: [KeyboardKeySpec] = []
+        for n in 1...12 {
+            fkeys.append(KeyboardKeySpec(
+                label: "F\(n)", key: "F\(n)",
+                code: "F\(n)", keyCode: 111 + n))
+        }
+        let funcs: [KeyboardKeySpec] = [
+            .init(label: "空格", key: " ", code: "Space",
+                  keyCode: 32),
+            .init(label: "回车", key: "Enter",
+                  code: "Enter", keyCode: 13),
+            .init(label: "Esc", key: "Escape",
+                  code: "Escape", keyCode: 27),
+            .init(label: "Shift", key: "Shift",
+                  code: "ShiftLeft", keyCode: 16),
+            .init(label: "Ctrl", key: "Control",
+                  code: "ControlLeft", keyCode: 17),
+            .init(label: "Alt", key: "Alt",
+                  code: "AltLeft", keyCode: 18),
+            .init(label: "Tab", key: "Tab", code: "Tab",
+                  keyCode: 9),
+            .init(label: "⌫", key: "Backspace",
+                  code: "Backspace", keyCode: 8),
+            .init(label: "Del", key: "Delete",
+                  code: "Delete", keyCode: 46),
+            .init(label: "↑", key: "ArrowUp",
+                  code: "ArrowUp", keyCode: 38),
+            .init(label: "↓", key: "ArrowDown",
+                  code: "ArrowDown", keyCode: 40),
+            .init(label: "←", key: "ArrowLeft",
+                  code: "ArrowLeft", keyCode: 37),
+            .init(label: "→", key: "ArrowRight",
+                  code: "ArrowRight", keyCode: 39),
+            .init(label: "Home", key: "Home",
+                  code: "Home", keyCode: 36),
+            .init(label: "End", key: "End", code: "End",
+                  keyCode: 35),
+            .init(label: "PgUp", key: "PageUp",
+                  code: "PageUp", keyCode: 33),
+            .init(label: "PgDn", key: "PageDown",
+                  code: "PageDown", keyCode: 34),
+        ]
+        let punct: [KeyboardKeySpec] = [
+            .init(label: "-", key: "-", code: "Minus",
+                  keyCode: 189),
+            .init(label: "=", key: "=", code: "Equal",
+                  keyCode: 187),
+            .init(label: "[", key: "[",
+                  code: "BracketLeft", keyCode: 219),
+            .init(label: "]", key: "]",
+                  code: "BracketRight", keyCode: 221),
+            .init(label: ";", key: ";",
+                  code: "Semicolon", keyCode: 186),
+            .init(label: "'", key: "'", code: "Quote",
+                  keyCode: 222),
+            .init(label: ",", key: ",", code: "Comma",
+                  keyCode: 188),
+            .init(label: ".", key: ".", code: "Period",
+                  keyCode: 190),
+            .init(label: "/", key: "/", code: "Slash",
+                  keyCode: 191),
+            .init(label: "\\", key: "\\",
+                  code: "Backslash", keyCode: 220),
+            .init(label: "`", key: "`",
+                  code: "Backquote", keyCode: 192),
+        ]
+        return [("字母", letters), ("数字", digits),
+                ("功能键", funcs), ("F1–F12", fkeys),
+                ("标点", punct)]
+    }()
 }
 
 final class VirtualKeysView: UIView {
     /// (type, key, code, keyCode, MV/MZ Input state name)
-    var keyHandler: ((String, String, String, Int, String) -> Void)?
-    private var settings = VirtualKeySettings.load()
-
-    private struct KeySpec {
-        var title: String
-        var iconTitle: String
-        var key: String
-        var code: String
-        var keyCode: Int
-        var name: String
+    var keyHandler: ((String, String, String, Int,
+                      String) -> Void)?
+    /// Editor mode: drag to move, tap to select, no
+    /// key events are sent.
+    var editing = false {
+        didSet { rebuild() }
     }
+    var selectedID: String? {
+        didSet { refreshSelection() }
+    }
+    var onSelectItem: ((String) -> Void)?
+    var onMoveItem: ((String, Double, Double) -> Void)?
+    private(set) var items: [VirtualButtonItem] = []
+    private var buttons: [String: UIButton] = [:]
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         isUserInteractionEnabled = true
-        build()
+        isMultipleTouchEnabled = true
+        items = VirtualKeyLayout.load()
+        rebuild()
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
-    /// Only the buttons receive touches; the rest passes through to the game.
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+    /// Only the buttons receive touches; the rest
+    /// passes through to the game.
+    override func hitTest(_ point: CGPoint,
+                          with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
         return hit === self ? nil : hit
     }
 
-    func applySettings(_ newSettings: VirtualKeySettings) {
-        settings = newSettings
-        subviews.forEach { $0.removeFromSuperview() }
-        build()
+    func applyLayout(_ newItems: [VirtualButtonItem]) {
+        items = newItems.map { $0.clamped() }
+        rebuild()
     }
 
-    private func makeButton(_ spec: KeySpec) -> UIButton {
+    /// Back-compat for settings preview callers.
+    func applySettings(_ settings: VirtualKeySettings) {
+        applyLayout(VirtualKeyLayout.load())
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        positionButtons()
+    }
+
+    private func positionButtons() {
+        guard bounds.width > 0, bounds.height > 0
+        else { return }
+        for item in items {
+            guard let button = buttons[item.id]
+            else { continue }
+            let size = CGFloat(item.size)
+            button.frame = CGRect(
+                x: CGFloat(item.x) * bounds.width - size / 2,
+                y: CGFloat(item.y) * bounds.height - size / 2,
+                width: size, height: size)
+        }
+    }
+
+    private func refreshSelection() {
+        for (id, button) in buttons {
+            let selected = editing && id == selectedID
+            button.layer.borderWidth = selected ? 2.5 : 1
+            button.layer.borderColor = selected
+                ? UIColor.systemYellow.cgColor
+                : UIColor(white: 1, alpha: 0.35).cgColor
+        }
+    }
+
+    private func rebuild() {
+        subviews.forEach { $0.removeFromSuperview() }
+        buttons.removeAll()
+        for item in items {
+            let button = makeButton(item)
+            buttons[item.id] = button
+            addSubview(button)
+        }
+        positionButtons()
+        refreshSelection()
+    }
+
+    private func makeButton(
+        _ item: VirtualButtonItem) -> UIButton {
         let button = UIButton(type: .custom)
-        button.setTitle(settings.iconLabels
-                        ? spec.iconTitle : spec.title,
-                        for: .normal)
+        button.setTitle(item.label, for: .normal)
         button.titleLabel?.font = .boldSystemFont(
-            ofSize: max(13, CGFloat(settings.size) * 0.26))
-        button.setTitleColor(UIColor(white: 1, alpha: 0.92),
-                             for: .normal)
+            ofSize: max(12, CGFloat(item.size) * 0.26))
+        button.titleLabel?.adjustsFontSizeToFitWidth = true
+        button.titleLabel?.minimumScaleFactor = 0.6
+        button.setTitleColor(
+            UIColor(white: 1, alpha: 0.92), for: .normal)
         let idle = UIColor(white: 0,
-                           alpha: CGFloat(settings.opacity))
+                           alpha: CGFloat(item.opacity))
         button.backgroundColor = idle
-        button.layer.cornerRadius =
-            CGFloat(settings.size) * 0.24
+        button.layer.cornerRadius = CGFloat(item.size) * 0.24
         button.layer.borderWidth = 1
         button.layer.borderColor =
             UIColor(white: 1, alpha: 0.35).cgColor
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.widthAnchor.constraint(
-            equalToConstant: CGFloat(settings.size)).isActive = true
-        button.heightAnchor.constraint(
-            equalToConstant: CGFloat(settings.size)).isActive = true
-        let down = UIAction { [weak self] _ in
-            button.backgroundColor =
-                UIColor(white: 1, alpha: 0.55)
-            button.layer.borderColor =
-                UIColor(white: 1, alpha: 0.95).cgColor
-            self?.keyHandler?("keydown", spec.key, spec.code,
-                              spec.keyCode, spec.name)
+        button.isMultipleTouchEnabled = true
+        if editing {
+            button.addAction(UIAction { [weak self] _ in
+                self?.selectedID = item.id
+                self?.onSelectItem?(item.id)
+            }, for: .touchUpInside)
+            let pan = UIPanGestureRecognizer(
+                target: self,
+                action: #selector(dragButton(_:)))
+            button.addGestureRecognizer(pan)
+            button.accessibilityIdentifier = item.id
+        } else {
+            let down = UIAction { [weak self] _ in
+                button.backgroundColor =
+                    UIColor(white: 1, alpha: 0.55)
+                self?.keyHandler?(
+                    "keydown", item.key, item.code,
+                    item.keyCode, item.name)
+            }
+            let up = UIAction { [weak self] _ in
+                button.backgroundColor = idle
+                self?.keyHandler?(
+                    "keyup", item.key, item.code,
+                    item.keyCode, item.name)
+            }
+            button.addAction(down, for: .touchDown)
+            button.addAction(up, for: [.touchUpInside,
+                                       .touchUpOutside,
+                                       .touchCancel])
         }
-        let up = UIAction { [weak self] _ in
-            button.backgroundColor = idle
-            button.layer.borderColor =
-                UIColor(white: 1, alpha: 0.35).cgColor
-            self?.keyHandler?("keyup", spec.key, spec.code,
-                              spec.keyCode, spec.name)
-        }
-        button.addAction(down, for: .touchDown)
-        button.addAction(up, for: [.touchUpInside, .touchUpOutside, .touchCancel])
         return button
     }
 
-    private func build() {
-        let spacing = CGFloat(settings.spacing)
-        let margin = CGFloat(settings.margin)
-        var constraints: [NSLayoutConstraint] = []
-
-        if settings.showDirection {
-            let up = makeButton(KeySpec(title: "↑", iconTitle: "↑", key: "ArrowUp", code: "ArrowUp", keyCode: 38, name: "up"))
-            let down = makeButton(KeySpec(title: "↓", iconTitle: "↓", key: "ArrowDown", code: "ArrowDown", keyCode: 40, name: "down"))
-            let left = makeButton(KeySpec(title: "←", iconTitle: "←", key: "ArrowLeft", code: "ArrowLeft", keyCode: 37, name: "left"))
-            let right = makeButton(KeySpec(title: "→", iconTitle: "→", key: "ArrowRight", code: "ArrowRight", keyCode: 39, name: "right"))
-            let dpadRow = UIStackView(
-                arrangedSubviews: [left, down, right])
-            dpadRow.axis = .horizontal
-            dpadRow.spacing = spacing
-            let dpad = UIStackView(arrangedSubviews: [up, dpadRow])
-            dpad.axis = .vertical
-            dpad.alignment = .center
-            dpad.spacing = spacing
-            dpad.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(dpad)
-            if settings.leftHanded {
-                constraints.append(
-                    dpad.trailingAnchor.constraint(
-                        equalTo: safeAreaLayoutGuide.trailingAnchor,
-                        constant: -margin))
-            } else {
-                constraints.append(
-                    dpad.leadingAnchor.constraint(
-                        equalTo: safeAreaLayoutGuide.leadingAnchor,
-                        constant: margin))
+    @objc private func dragButton(
+        _ gesture: UIPanGestureRecognizer) {
+        guard editing,
+              let button = gesture.view as? UIButton,
+              let id = button.accessibilityIdentifier,
+              bounds.width > 0, bounds.height > 0
+        else { return }
+        let translation = gesture.translation(in: self)
+        button.center = CGPoint(
+            x: button.center.x + translation.x,
+            y: button.center.y + translation.y)
+        gesture.setTranslation(.zero, in: self)
+        if gesture.state == .began {
+            selectedID = id
+            onSelectItem?(id)
+            bringSubviewToFront(button)
+        }
+        if gesture.state == .changed ||
+            gesture.state == .ended ||
+            gesture.state == .cancelled {
+            let relX = Double(button.center.x / bounds.width)
+            let relY = Double(button.center.y / bounds.height)
+            if let idx = items.firstIndex(
+                    where: { $0.id == id }) {
+                items[idx].x = relX
+                items[idx].y = relY
+                items[idx] = items[idx].clamped()
             }
-            constraints.append(
-                dpad.bottomAnchor.constraint(
-                    equalTo: safeAreaLayoutGuide.bottomAnchor,
-                    constant: -margin))
+            onMoveItem?(id, relX, relY)
         }
-
-        var actionSpecs: [KeySpec] = []
-        if settings.showMenu {
-            actionSpecs.append(KeySpec(title: "菜单", iconTitle: "☰", key: "Escape", code: "Escape", keyCode: 27, name: "escape"))
-        }
-        if settings.showShift {
-            actionSpecs.append(KeySpec(title: "冲刺", iconTitle: "»", key: "Shift", code: "ShiftLeft", keyCode: 16, name: "shift"))
-        }
-        if settings.showCancel {
-            actionSpecs.append(KeySpec(title: "取消", iconTitle: "✕", key: "Escape", code: "Escape", keyCode: 27, name: "cancel"))
-        }
-        if settings.showConfirm {
-            actionSpecs.append(KeySpec(title: "确定", iconTitle: "✓", key: "Enter", code: "Enter", keyCode: 13, name: "ok"))
-        }
-        if !actionSpecs.isEmpty {
-            let actions = UIStackView(
-                arrangedSubviews: actionSpecs.map(makeButton))
-            actions.axis = .horizontal
-            actions.spacing = spacing
-            actions.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(actions)
-            if settings.leftHanded {
-                constraints.append(
-                    actions.leadingAnchor.constraint(
-                        equalTo: safeAreaLayoutGuide.leadingAnchor,
-                        constant: margin))
-            } else {
-                constraints.append(
-                    actions.trailingAnchor.constraint(
-                        equalTo: safeAreaLayoutGuide.trailingAnchor,
-                        constant: -margin))
-            }
-            constraints.append(
-                actions.bottomAnchor.constraint(
-                    equalTo: safeAreaLayoutGuide.bottomAnchor,
-                    constant: -margin))
-        }
-        NSLayoutConstraint.activate(constraints)
     }
 }

@@ -441,7 +441,7 @@ private final class SettingsViewController: UITableViewController {
     override func tableView(
         _ tableView: UITableView,
         numberOfRowsInSection section: Int) -> Int {
-        [2, 3, 2, 5, 1, 2][section]
+        [2, 4, 2, 5, 1, 2][section]
     }
 
     override func tableView(
@@ -478,6 +478,12 @@ private final class SettingsViewController: UITableViewController {
                 self?.host?.applyDiagSetting()
             }
         case (1, 2):
+            return makeCell(
+                tableView, title: "重置菜单按钮位置",
+                detail: "回到右上角",
+                symbol: "arrow.counterclockwise",
+                accessory: .disclosureIndicator)
+        case (1, 3):
             return switchCell(
                 tableView, title: "游戏时防息屏",
                 symbol: "sun.max", isOn: host.keepAwakeEnabled) {
@@ -588,6 +594,15 @@ private final class SettingsViewController: UITableViewController {
             vk.host = host
             navigationController?.pushViewController(
                 vk, animated: true)
+        case (1, 2):
+            host.resetMenuButtonPosition()
+            let alert = UIAlertController(
+                title: "已重置",
+                message: "☰ 菜单按钮已回到右上角。",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(
+                title: "好", style: .default))
+            present(alert, animated: true)
         case (3, 1):
             host.openCheatMenuFromSettings()
         case (3, 2):
@@ -623,20 +638,17 @@ private final class VirtualKeySettingsViewController:
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // Live preview: the real VirtualKeysView in a
-        // rounded container; touches disabled so slider
-        // drags never fire keys.
         let container = UIView(frame: CGRect(
-            x: 0, y: 0, width: view.bounds.width, height: 190))
+            x: 0, y: 0, width: view.bounds.width, height: 210))
         container.backgroundColor = .secondarySystemBackground
         preview.frame = container.bounds
         preview.autoresizingMask = [.flexibleWidth,
                                     .flexibleHeight]
         preview.isUserInteractionEnabled = false
-        preview.applySettings(settings)
+        preview.applyLayout(VirtualKeyLayout.load())
         container.addSubview(preview)
         let caption = UILabel()
-        caption.text = "预览（实际位置以游戏内为准）"
+        caption.text = "预览（横屏游戏内效果）"
         caption.font = .preferredFont(forTextStyle: .footnote)
         caption.textColor = .secondaryLabel
         caption.textAlignment = .center
@@ -648,9 +660,28 @@ private final class VirtualKeySettingsViewController:
         tableView.tableHeaderView = container
     }
 
-    private func apply() {
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        preview.applyLayout(VirtualKeyLayout.load())
+        tableView.reloadData()
+    }
+
+    private func applyGlobal(size: Double? = nil,
+                             opacity: Double? = nil) {
+        var items = VirtualKeyLayout.load()
+        for i in items.indices {
+            if let size = size { items[i].size = size }
+            if let opacity = opacity {
+                items[i].opacity = opacity
+            }
+        }
+        VirtualKeyLayout.save(items)
+        if let size = size { settings.size = size }
+        if let opacity = opacity {
+            settings.opacity = opacity
+        }
         settings.save()
-        preview.applySettings(settings)
+        preview.applyLayout(items)
         host?.applyVirtualKeysSetting()
     }
 
@@ -660,19 +691,30 @@ private final class VirtualKeySettingsViewController:
     override func tableView(
         _ tableView: UITableView,
         titleForHeaderInSection section: Int) -> String? {
-        ["外观", "布局与显隐", ""][section]
+        ["布局", "全部按钮", ""][section]
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        titleForFooterInSection section: Int) -> String? {
+        section == 0
+            ? "编辑器里可拖动任意按钮到任意位置，"
+              + "并按电脑键盘添加任意新按钮"
+              + "（字母/数字/F1–F12/方向/标点等）。"
+            : nil
     }
 
     override func tableView(
         _ tableView: UITableView,
         numberOfRowsInSection section: Int) -> Int {
-        [4, 8, 1][section]
+        [1, 3, 1][section]
     }
 
     override func tableView(
         _ tableView: UITableView,
         heightForRowAt indexPath: IndexPath) -> CGFloat {
-        indexPath.section == 0 ? 76 : 44
+        indexPath.section == 1 && indexPath.row < 2
+            ? 76 : 44
     }
 
     override func tableView(
@@ -680,106 +722,33 @@ private final class VirtualKeySettingsViewController:
         cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         switch (indexPath.section, indexPath.row) {
         case (0, 0):
+            return makeCell(
+                tableView, title: "编辑布局（拖动 / 添加按钮）",
+                detail: "\(VirtualKeyLayout.load().count) 个",
+                symbol: "hand.draw",
+                accessory: .disclosureIndicator)
+        case (1, 0):
             let cell = SliderCell(
-                title: "按钮大小", symbol: "square.resize",
-                min: 40, max: 88, value: settings.size)
+                title: "全部按钮大小", symbol: "square.resize",
+                min: 36, max: 100, value: settings.size)
             cell.format = { "\(Int($0)) pt" }
             cell.refreshValue()
             cell.onChange = { [weak self] v in
-                self?.settings.size = v
-                self?.apply()
+                self?.applyGlobal(size: v)
             }
             return cell
-        case (0, 1):
+        case (1, 1):
             let cell = SliderCell(
-                title: "透明度", symbol: "circle.lefthalf.filled",
+                title: "全部按钮透明度",
+                symbol: "circle.lefthalf.filled",
                 min: 0.10, max: 0.85, value: settings.opacity)
             cell.format = { "\(Int($0 * 100))%" }
             cell.refreshValue()
             cell.onChange = { [weak self] v in
-                self?.settings.opacity = v
-                self?.apply()
+                self?.applyGlobal(opacity: v)
             }
             return cell
-        case (0, 2):
-            let cell = SliderCell(
-                title: "按钮间距", symbol: "arrow.left.and.right",
-                min: 2, max: 18, value: settings.spacing)
-            cell.format = { "\(Int($0)) pt" }
-            cell.refreshValue()
-            cell.onChange = { [weak self] v in
-                self?.settings.spacing = v
-                self?.apply()
-            }
-            return cell
-        case (0, 3):
-            let cell = SliderCell(
-                title: "边缘距离", symbol: "rectangle.inset.filled",
-                min: 4, max: 48, value: settings.margin)
-            cell.format = { "\(Int($0)) pt" }
-            cell.refreshValue()
-            cell.onChange = { [weak self] v in
-                self?.settings.margin = v
-                self?.apply()
-            }
-            return cell
-        case (1, 0):
-            return switchCell(
-                tableView, title: "左右手互换",
-                symbol: "arrow.left.arrow.right",
-                isOn: settings.leftHanded) { [weak self] on in
-                self?.settings.leftHanded = on
-                self?.apply()
-            }
-        case (1, 1):
-            return switchCell(
-                tableView, title: "显示方向键",
-                symbol: "dpad", isOn: settings.showDirection) {
-                [weak self] on in
-                self?.settings.showDirection = on
-                self?.apply()
-            }
         case (1, 2):
-            return switchCell(
-                tableView, title: "显示确定键",
-                symbol: "checkmark.circle",
-                isOn: settings.showConfirm) { [weak self] on in
-                self?.settings.showConfirm = on
-                self?.apply()
-            }
-        case (1, 3):
-            return switchCell(
-                tableView, title: "显示取消键",
-                symbol: "xmark.circle",
-                isOn: settings.showCancel) { [weak self] on in
-                self?.settings.showCancel = on
-                self?.apply()
-            }
-        case (1, 4):
-            return switchCell(
-                tableView, title: "显示菜单键",
-                symbol: "line.3.horizontal",
-                isOn: settings.showMenu) { [weak self] on in
-                self?.settings.showMenu = on
-                self?.apply()
-            }
-        case (1, 5):
-            return switchCell(
-                tableView, title: "显示冲刺键",
-                symbol: "forward.fill",
-                isOn: settings.showShift) { [weak self] on in
-                self?.settings.showShift = on
-                self?.apply()
-            }
-        case (1, 6):
-            return switchCell(
-                tableView, title: "图标样式（✓ ✕ ☰ »）",
-                symbol: "textformat",
-                isOn: settings.iconLabels) { [weak self] on in
-                self?.settings.iconLabels = on
-                self?.apply()
-            }
-        case (1, 7):
             return switchCell(
                 tableView, title: "虚拟按键总开关",
                 symbol: "gamecontroller",
@@ -799,11 +768,398 @@ private final class VirtualKeySettingsViewController:
         _ tableView: UITableView,
         didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        if indexPath.section == 2 {
-            VirtualKeySettings.reset()
-            settings = VirtualKeySettings.load()
-            apply()
-            tableView.reloadData()
+        switch (indexPath.section, indexPath.row) {
+        case (0, 0):
+            let editor = ButtonLayoutEditorViewController()
+            editor.host = host
+            navigationController?.pushViewController(
+                editor, animated: true)
+        case (2, 0):
+            let alert = UIAlertController(
+                title: "恢复默认布局？",
+                message: "自定义位置和添加的按钮会被清除。",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(
+                title: "取消", style: .cancel))
+            alert.addAction(UIAlertAction(
+                title: "恢复", style: .destructive) {
+                [weak self] _ in
+                VirtualKeySettings.reset()
+                self?.settings = VirtualKeySettings.load()
+                self?.preview.applyLayout(
+                    VirtualKeyLayout.load())
+                self?.host?.applyVirtualKeysSetting()
+                self?.tableView.reloadData()
+            })
+            present(alert, animated: true)
+        default:
+            break
         }
+    }
+}
+
+// MARK: - 按钮布局编辑器
+
+/// Full-screen landscape editor (v2.1): drag any
+/// button anywhere, add arbitrary PC-keyboard buttons,
+/// per-button size/opacity/label, copy/delete.
+/// Positions are relative (0-1) and saved on every
+/// change; preview is the real VirtualKeysView, so
+/// what you see is what the game shows.
+private final class ButtonLayoutEditorViewController:
+    UIViewController {
+    weak var host: GameViewController?
+    private var items: [VirtualButtonItem] =
+        VirtualKeyLayout.load()
+    private var selectedID: String?
+    private let canvas = VirtualKeysView(frame: .zero)
+    private let warningLabel = UILabel()
+    private let sizeSlider = UISlider()
+    private let opacitySlider = UISlider()
+    private let sizeLabel = UILabel()
+    private let opacityLabel = UILabel()
+    private let selectionLabel = UILabel()
+
+    override var supportedInterfaceOrientations:
+        UIInterfaceOrientationMask { .landscape }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "编辑布局"
+        view.backgroundColor = .black
+        canvas.editing = true
+        canvas.applyLayout(items)
+        canvas.onSelectItem = { [weak self] id in
+            self?.selectedID = id
+            self?.syncPanel()
+        }
+        canvas.onMoveItem = { [weak self] id, x, y in
+            guard let self = self,
+                  let idx = self.items.firstIndex(
+                      where: { $0.id == id }) else { return }
+            self.items[idx].x = x
+            self.items[idx].y = y
+            self.items[idx] = self.items[idx].clamped()
+            self.persist()
+        }
+        view.addSubview(canvas)
+
+        let bar = UIStackView()
+        bar.axis = .horizontal
+        bar.spacing = 14
+        bar.alignment = .center
+        func barButton(_ title: String,
+                       _ action: @escaping () -> Void)
+            -> UIButton {
+            let b = UIButton(type: .system)
+            b.setTitle(title, for: .normal)
+            b.titleLabel?.font = .boldSystemFont(ofSize: 15)
+            b.addAction(UIAction { _ in action() },
+                        for: .touchUpInside)
+            return b
+        }
+        bar.addArrangedSubview(barButton("＋ 添加") {
+            [weak self] in self?.addButton()
+        })
+        bar.addArrangedSubview(barButton("复制") {
+            [weak self] in self?.copySelected()
+        })
+        bar.addArrangedSubview(barButton("改标签") {
+            [weak self] in self?.renameSelected()
+        })
+        bar.addArrangedSubview(barButton("删除") {
+            [weak self] in self?.deleteSelected()
+        })
+        selectionLabel.textColor = .white
+        selectionLabel.font = .systemFont(ofSize: 13)
+        bar.addArrangedSubview(selectionLabel)
+        view.addSubview(bar)
+
+        warningLabel.textColor = .systemYellow
+        warningLabel.font = .systemFont(ofSize: 12)
+        warningLabel.numberOfLines = 1
+        view.addSubview(warningLabel)
+
+        for (slider, label, text, lo, hi) in [
+            (sizeSlider, sizeLabel, "大小", Float(36),
+             Float(100)),
+            (opacitySlider, opacityLabel, "透明度",
+             Float(0.10), Float(0.85)),
+        ] {
+            slider.minimumValue = lo
+            slider.maximumValue = hi
+            label.text = text
+            label.textColor = .white
+            label.font = .systemFont(ofSize: 13)
+            view.addSubview(label)
+            view.addSubview(slider)
+        }
+        sizeSlider.addAction(UIAction { [weak self] _ in
+            self?.applyPanel(size: Double(
+                self?.sizeSlider.value ?? 58))
+        }, for: .valueChanged)
+        opacitySlider.addAction(UIAction { [weak self] _ in
+            self?.applyPanel(opacity: Double(
+                self?.opacitySlider.value ?? 0.3))
+        }, for: .valueChanged)
+
+        canvas.translatesAutoresizingMaskIntoConstraints =
+            false
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        warningLabel.translatesAutoresizingMaskIntoConstraints =
+            false
+        for v in [sizeSlider, opacitySlider, sizeLabel,
+                  opacityLabel] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+        }
+        let safe = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            canvas.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor),
+            canvas.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor),
+            canvas.topAnchor.constraint(
+                equalTo: view.topAnchor),
+            canvas.bottomAnchor.constraint(
+                equalTo: view.bottomAnchor),
+            bar.leadingAnchor.constraint(
+                equalTo: safe.leadingAnchor, constant: 12),
+            bar.topAnchor.constraint(
+                equalTo: safe.topAnchor, constant: 6),
+            warningLabel.leadingAnchor.constraint(
+                equalTo: safe.leadingAnchor, constant: 12),
+            warningLabel.topAnchor.constraint(
+                equalTo: bar.bottomAnchor, constant: 4),
+            sizeLabel.leadingAnchor.constraint(
+                equalTo: safe.leadingAnchor, constant: 12),
+            sizeLabel.bottomAnchor.constraint(
+                equalTo: safe.bottomAnchor, constant: -10),
+            sizeSlider.leadingAnchor.constraint(
+                equalTo: sizeLabel.trailingAnchor,
+                constant: 8),
+            sizeSlider.widthAnchor.constraint(
+                equalToConstant: 170),
+            sizeSlider.centerYAnchor.constraint(
+                equalTo: sizeLabel.centerYAnchor),
+            opacityLabel.leadingAnchor.constraint(
+                equalTo: sizeSlider.trailingAnchor,
+                constant: 16),
+            opacityLabel.centerYAnchor.constraint(
+                equalTo: sizeLabel.centerYAnchor),
+            opacitySlider.leadingAnchor.constraint(
+                equalTo: opacityLabel.trailingAnchor,
+                constant: 8),
+            opacitySlider.widthAnchor.constraint(
+                equalToConstant: 170),
+            opacitySlider.centerYAnchor.constraint(
+                equalTo: sizeLabel.centerYAnchor),
+        ])
+        syncPanel()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            view.window?.windowScene?.requestGeometryUpdate(
+                .iOS(interfaceOrientations: .landscape)) {
+                _ in }
+        }
+    }
+
+    private func persist() {
+        VirtualKeyLayout.save(items)
+        host?.applyVirtualKeysSetting()
+        updateWarning()
+    }
+
+    private func refreshCanvas() {
+        canvas.applyLayout(items)
+        canvas.selectedID = selectedID
+        updateWarning()
+    }
+
+    private func updateWarning() {
+        // ☰ lives top-right in game and is always
+        // brought to front, so overlap is allowed but
+        // flagged: the button under it is hard to tap.
+        let clash = items.contains {
+            $0.x > 0.90 && $0.y < 0.20
+        }
+        warningLabel.text = clash
+            ? "⚠ 有按钮在右上 ☰ 区域，游戏内会被 ☰ 挡住"
+            : "拖动按钮调整位置，点选后可改大小/透明度/标签"
+    }
+
+    private var selectedIndex: Int? {
+        guard let id = selectedID else { return nil }
+        return items.firstIndex(where: { $0.id == id })
+    }
+
+    private func syncPanel() {
+        if let idx = selectedIndex {
+            let item = items[idx]
+            selectionLabel.text =
+                "已选：\(item.label)（\(item.code)）"
+            sizeSlider.value = Float(item.size)
+            opacitySlider.value = Float(item.opacity)
+        } else {
+            selectionLabel.text = "未选中（滑杆改全部）"
+        }
+        updateWarning()
+    }
+
+    private func applyPanel(size: Double? = nil,
+                            opacity: Double? = nil) {
+        if let idx = selectedIndex {
+            if let size = size { items[idx].size = size }
+            if let opacity = opacity {
+                items[idx].opacity = opacity
+            }
+            items[idx] = items[idx].clamped()
+        } else {
+            for i in items.indices {
+                if let size = size { items[i].size = size }
+                if let opacity = opacity {
+                    items[i].opacity = opacity
+                }
+                items[i] = items[i].clamped()
+            }
+        }
+        persist()
+        refreshCanvas()
+    }
+
+    private func addButton() {
+        let picker = KeyboardPickerViewController()
+        picker.onPick = { [weak self] spec in
+            guard let self = self else { return }
+            let id = "k" + String(
+                UUID().uuidString.prefix(8)).lowercased()
+            let offset = Double(self.items.count % 5) * 0.03
+            let item = VirtualButtonItem(
+                id: id, label: spec.label, key: spec.key,
+                code: spec.code, keyCode: spec.keyCode,
+                name: "custom-" + id,
+                x: 0.5 + offset, y: 0.45 + offset,
+                size: 58, opacity: 0.30).clamped()
+            self.items.append(item)
+            self.selectedID = id
+            self.persist()
+            self.refreshCanvas()
+            self.syncPanel()
+        }
+        navigationController?.pushViewController(
+            picker, animated: true)
+    }
+
+    private func copySelected() {
+        guard let idx = selectedIndex else { return }
+        var copy = items[idx]
+        let id = "k" + String(
+            UUID().uuidString.prefix(8)).lowercased()
+        copy.id = id
+        if copy.name.hasPrefix("custom-") {
+            copy.name = "custom-" + id
+        }
+        copy.x += 0.05
+        copy.y += 0.08
+        copy = copy.clamped()
+        items.append(copy)
+        selectedID = id
+        persist()
+        refreshCanvas()
+        syncPanel()
+    }
+
+    private func deleteSelected() {
+        guard let idx = selectedIndex else { return }
+        items.remove(at: idx)
+        selectedID = nil
+        persist()
+        refreshCanvas()
+        syncPanel()
+    }
+
+    private func renameSelected() {
+        guard let idx = selectedIndex else { return }
+        let alert = UIAlertController(
+            title: "按钮标签", message: nil,
+            preferredStyle: .alert)
+        alert.addTextField {
+            $0.text = self.items[idx].label
+            $0.placeholder = "标签文字"
+        }
+        alert.addAction(UIAlertAction(
+            title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(
+            title: "好", style: .default) {
+            [weak self] _ in
+            guard let self = self,
+                  let text = alert.textFields?.first?.text,
+                  !text.isEmpty,
+                  let i = self.selectedIndex else { return }
+            self.items[i].label = String(text.prefix(6))
+            self.persist()
+            self.refreshCanvas()
+            self.syncPanel()
+        })
+        present(alert, animated: true)
+    }
+}
+
+private final class KeyboardPickerViewController:
+    UITableViewController {
+    var onPick: ((KeyboardKeySpec) -> Void)?
+
+    init() {
+        super.init(style: .insetGrouped)
+        title = "添加按钮（电脑键盘）"
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func numberOfSections(
+        in tableView: UITableView) -> Int {
+        KeyboardCatalog.sections.count
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        titleForHeaderInSection section: Int) -> String? {
+        KeyboardCatalog.sections[section].title
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        numberOfRowsInSection section: Int) -> Int {
+        KeyboardCatalog.sections[section].keys.count
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        cellForRowAt indexPath: IndexPath)
+        -> UITableViewCell {
+        let spec = KeyboardCatalog.sections[indexPath.section]
+            .keys[indexPath.row]
+        let cell = UITableViewCell(style: .value1,
+                                   reuseIdentifier: nil)
+        cell.textLabel?.text = spec.label
+        cell.detailTextLabel?.text =
+            "\(spec.code) · keyCode \(spec.keyCode)"
+        return cell
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        let spec = KeyboardCatalog.sections[indexPath.section]
+            .keys[indexPath.row]
+        onPick?(spec)
+        navigationController?.popViewController(
+            animated: true)
     }
 }

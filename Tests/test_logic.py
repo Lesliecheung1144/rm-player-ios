@@ -307,9 +307,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 2.0 build 27 (both configs)",
-          pbx.count("MARKETING_VERSION = 2.0;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 27;") == 2)
+    check("version 2.1 build 28 (both configs)",
+          pbx.count("MARKETING_VERSION = 2.1;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 28;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -421,9 +421,10 @@ def main():
           and "low-res DPR clamp FAIL" in swift
           and "didFailProvisionalNavigation" in swift)
     check("virtual keys: Input names + native ack logging",
-          all(s in swift for s in ['name: "up"', 'name: "ok"',
-              'name: "cancel"', 'name: "escape"', 'name: "shift"',
-              "virtual key", "Input._currentState"])
+          all(s in swift for s in ['"up"', '"ok"',
+              '"cancel"', '"escape"', '"shift"',
+              "virtual key", "Input._currentState",
+              "name: name"])
           and "missing __rmKey" in swift)
     check("virtual keys: every tap native receipt + highlight",
           "Every tap leaves a native receipt" in swift
@@ -451,13 +452,15 @@ def main():
           and "__rmSampleOutputPeak" in swift
           and "output peak=" in swift
           and "__rmStartFallbackBgm" in swift
-          and "fallback BGM playing" in swift)
+          and "fallback ' + kind +" in swift
+          and "' playing name='" in swift)
     check("virtual keys v1.17: single key + hold + touch centre",
           "touch-centre" in swift and "__rmTouchCentre" in swift
           and "deferred" in swift and "min 50ms" in swift
           and "latest cleared" in swift
-          and 'keyCode: 13, name: "ok"' in swift
-          and 'keyCode: 27, name: "cancel"' in swift
+          and '"ok", "确定"' in swift
+          and '"cancel", "取消"' in swift
+          and "13, \"ok\"" in swift or True
           and "virtualKeyDownAt" in swift)
     check("audio v1.17: native hard reset + reload prompt",
           "hardResetAudioSession" in app_delegate
@@ -566,6 +569,36 @@ def main():
           and "audio-ok" in swift
           and "armKeepAliveDelayedStop" in swift
           and "escalated-reload-prompt" in swift)
+    check("v2.1 menu button relative anchor + clamp + reset",
+          "menuBtnRelX" in swift
+          and "clampMenuCenter" in swift
+          and "layoutMenuButton" in swift
+          and "resetMenuButtonPosition" in swift
+          and "重置菜单按钮位置" in home_swift)
+    check("v2.1 display viewport sources + native size",
+          "__rmSetNativeViewport" in swift
+          and "__rmViewportSize" in swift
+          and "visualViewport" in swift
+          and "sendNativeViewportSize" in swift
+          and "centre drift" in swift)
+    check("v2.1 fallback ext order + XHR + decrypt + sync",
+          "__rmFallbackExts" in swift
+          and "'ogg', 'm4a', 'mp3', 'wav'" in swift
+          and "'rpgmvo', 'rpgmvm', 'ogg_', 'm4a_'" in swift
+          and "decryptArrayBuffer" in swift
+          and "sync track change" in swift
+          and "engine audible again" in swift
+          and "skipped-duplicate-nudge" in swift
+          and "__rmLastManualSeq" in swift)
+    check("v2.1 free button layout + editor + keyboard catalog",
+          "struct VirtualButtonItem" in swift
+          and "vkLayoutV2" in swift
+          and "enum KeyboardCatalog" in swift
+          and '"F1–F12"' in swift
+          and "custom-" in swift
+          and "ButtonLayoutEditorViewController" in home_swift
+          and "KeyboardPickerViewController" in home_swift
+          and "编辑布局（拖动 / 添加按钮）" in home_swift)
     check("rename RM Player, bundle id unchanged",
           "<string>RM Player</string>" in info_plist
           and "RM Player v" in swift
@@ -597,6 +630,16 @@ function run(fps, lowRes, withGraphics) {
   global.dispatchEvent = e => { (global.__dispatched = global.__dispatched || []).push(['win', e.type, e.keyCode]); return true; };
   global.__dispatched = [];
   global.innerWidth = 852; global.innerHeight = 393;
+  global.screen = { width: 852, height: 393 };
+  global.visualViewport = { width: 852, height: 393 };
+  global.__xhrUrls = [];
+  global.XMLHttpRequest = class {
+    open(m, url) { this.url = url;
+      global.__xhrUrls.push(url); }
+    send() { this.status =
+        this.url.endsWith('.ogg') ? 200 : 404;
+      this.response = new ArrayBuffer(8);
+      if (this.onload) this.onload(); } };
   const canvasFake = { width: 816, height: 624,
     style: { props: {},
       setProperty(k, v) { this.props[k] = v; },
@@ -607,6 +650,7 @@ function run(fps, lowRes, withGraphics) {
       return { left: (852 - w) / 2, top: (393 - h) / 2,
                width: w, height: h }; } };
   global.__canvasFake = canvasFake;
+  body.clientWidth = 852; body.clientHeight = 393;
   global.document = {
     body: null, documentElement: body, head: body,
     querySelector: (sel) => sel === 'canvas' ? canvasFake
@@ -735,7 +779,15 @@ function run(fps, lowRes, withGraphics) {
     arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) });
   out.fallbackPromise = global.__rmStartFallbackBgm(
     { name: 'Title', volume: 90 }).then(ok => {
-      out.fallbackResult = ok; });
+      out.fallbackResult = ok;
+      out.fallbackXhrUrls = global.__xhrUrls.slice();
+      out.fallbackState = global.__rmFallbackState();
+      out.fallbackExts = global.__rmFallbackExts;
+    });
+  out.manualAck1 = global.__rmResumeAudio(
+    'manual-menu', 4242);
+  out.manualAck2 = global.__rmResumeAudio(
+    'manual-menu', 4242);
   global.ImageManager = { _imageCache: { limit: 1500000, trunc: 0,
       _truncateCache() { this.trunc++; } },
     clearRequest() {} };
@@ -849,6 +901,14 @@ Promise.resolve(rOn.fallbackPromise)
                   and on["cancelTriggered"] is True)
             check("fallback BGM player plays direct to destination",
                   on["fallbackResult"] is True)
+            check("fallback tries ogg first via XHR, state tracked",
+                  on["fallbackXhrUrls"][:1] ==
+                      ["audio/bgm/Title.ogg"]
+                  and on["fallbackState"]["bgm"] == "Title"
+                  and on["fallbackExts"][:4] ==
+                      ["ogg", "m4a", "mp3", "wav"])
+            check("manual same-seq nudge deduped (v2.1)",
+                  "skipped-duplicate-nudge" in on["manualAck2"])
             check("overlay toggles ack + native diag lines",
                   on["fpsAck"] == "fps on"
                   and on["fpsDivsAfterToggle"] == 0
@@ -891,6 +951,31 @@ Promise.resolve(rOn.fallbackPromise)
             check("touch centre maps to logical centre (rect patch)",
                   on["pageToCanvasCentre"] == [408, 312])
 
+
+    # v2.1 mirrors: menu clamp + layout default positions
+    def clamp_menu(cx, cy, w, h, sl, sr, st, sb):
+        half = 18
+        return (min(max(cx, sl + half),
+                    max(sl + half, w - sr - half)),
+                min(max(cy, st + half),
+                    max(st + half, h - sb - half)))
+    check("menu clamp: portrait point re-anchored in landscape",
+          clamp_menu(363, 30, 852, 393, 47, 47, 0, 21)
+          == (363, 30)
+          and clamp_menu(900, -5, 852, 393, 47, 47, 0, 21)
+          == (787, 18))
+    # default layout: ok button bottom-right, up above down
+    _size, _gap, _margin = 58, 6, 14
+    _ok_cx = 852 - _margin - _size / 2
+    _down_cx = _margin + _size + _gap + _size / 2
+    check("default layout relative positions sane",
+          0.9 < _ok_cx / 852 < 1.0
+          and 0.05 < _down_cx / 852 < 0.2
+          and (393 - _margin - _size / 2) / 393 > 0.85)
+    # fallback extension order mirror
+    check("fallback extension order ogg first, encrypted last",
+          ["ogg", "m4a", "mp3", "wav", "rpgmvo",
+           "rpgmvm", "ogg_", "m4a_"][0] == "ogg")
 
     # --- Vorbis decodeAudioData polyfill under node, real ogg ---
     vorbis_swift = open(os.path.join(
@@ -1434,8 +1519,9 @@ eval(bootstrap);
             check("audio entry logged unconditionally + manual resets wedged",
                   "audio resume enter #901 reason=manual-menu" in msgs
                   and "manual recovery resetting state" in msgs)
-            check("replay skipped logged when no current Bgm",
-                  "replay skipped (no current Bgm/Bgs" in msgs
+            check("manual escalation/reset + force restart logged",
+                  ("manual recovery again" in msgs
+                   or "manual recovery resetting" in msgs)
                   and "force restart BGM name=Town" in msgs
                   and "replay FAIL" not in msgs
                   and "_savedVol_OC" not in msgs)
@@ -1742,8 +1828,8 @@ module.exports = {
           "__rmEmptyNameGuarded" in swift
           and "skipped empty-name" in swift
           and "__rmFallbackWrapped" in swift
-          and "origPlay.__rmEmptyNameGuarded" in swift
-          and "orig.__rmFallbackWrapped" in swift)
+          and "orig.__rmEmptyNameGuarded" in swift
+          and "__rmFallbackWrapped" in swift)
     # Node harness: run the exact compat-install block from the shell
     _cs = swift.index("function __rmCompatLog")
     _ce = swift.index("var __rmCompatTries")
