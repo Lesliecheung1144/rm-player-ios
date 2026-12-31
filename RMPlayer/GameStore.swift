@@ -25,6 +25,8 @@ final class GameStore {
     private let bookmarkKey = "gameFolderBookmark"
     private let relativeRootKey = "gameRootRelativePath"
     private let displayNameKey = "gameFolderDisplayName"
+    private let gameTitleKey = "gameTitleFromSystemJSON"
+    private let coverDiagnosticKey = "lastCoverDiagnostic"
     private let recentGamesKey = "recentGamesV1"
 
     /// The picked folder URL while access is being held.
@@ -37,6 +39,30 @@ final class GameStore {
 
     var savedDisplayName: String? {
         UserDefaults.standard.string(forKey: displayNameKey)
+    }
+
+    /// System.json gameTitle of the current game, when read.
+    /// The picked folder is often named "1" / "www" / a pack
+    /// codename (device screenshot v2.3: hero card showed
+    /// just "1"), so the library prefers the real title and
+    /// only falls back to the folder name.
+    var savedGameTitle: String? {
+        let t = UserDefaults.standard.string(
+            forKey: gameTitleKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (t?.isEmpty == false) ? t : nil
+    }
+
+    var savedDisplayTitle: String? {
+        savedGameTitle ?? savedDisplayName
+    }
+
+    /// Last cover-load diagnostic line (v2.4): cover failure
+    /// used to be silent, leaving only a placeholder icon
+    /// with no way to tell why. Surfaced in 诊断信息.
+    var lastCoverDiagnostic: String? {
+        UserDefaults.standard.string(
+            forKey: coverDiagnosticKey)
     }
 
     /// Stable per-game identity seed for the native save store:
@@ -53,6 +79,61 @@ final class GameStore {
         return picked.lastPathComponent + "|" + rel
     }
 
+    // MARK: - System.json info
+
+    struct SystemInfo {
+        var gameTitle: String?
+        var title1Name: String?
+        var title2Name: String?
+        var encryptionKey: String?
+    }
+
+    /// Pure parse of data/System.json contents (mirrored in
+    /// tests). Empty/whitespace titles count as missing.
+    static func parseSystemInfo(_ data: Data) -> SystemInfo {
+        var info = SystemInfo()
+        guard let obj = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any] else {
+            return info
+        }
+        func clean(_ key: String) -> String? {
+            let v = (obj[key] as? String)?
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            return (v?.isEmpty == false) ? v : nil
+        }
+        info.gameTitle = clean("gameTitle")
+        info.title1Name = clean("title1Name")
+        info.title2Name = clean("title2Name")
+        info.encryptionKey = clean("encryptionKey")
+        return info
+    }
+
+    /// Candidate roots for cover/title lookup: the recorded
+    /// root first, then www/WWW sub-roots. Legacy records
+    /// (or a re-picked outer folder) can point one level
+    /// above the real MV root, where data/System.json does
+    /// not exist but www/data/System.json does.
+    static func coverRootCandidates(_ root: URL) -> [URL] {
+        [root,
+         root.appendingPathComponent("www", isDirectory: true),
+         root.appendingPathComponent("WWW", isDirectory: true)]
+    }
+
+    /// First candidate root that actually has
+    /// data/System.json, with its parsed info.
+    func systemInfo(nearRoot root: URL)
+        -> (root: URL, info: SystemInfo)? {
+        for candidate in Self.coverRootCandidates(root) {
+            let file = candidate.appendingPathComponent(
+                "data/System.json")
+            if let data = try? Data(contentsOf: file) {
+                return (candidate, Self.parseSystemInfo(data))
+            }
+        }
+        return nil
+    }
+
     // MARK: - Save / restore
 
     func save(pickedFolder: URL, gameRootRelativePath: String,
@@ -66,10 +147,21 @@ final class GameStore {
             defaults.set(data, forKey: bookmarkKey)
             defaults.set(gameRootRelativePath, forKey: relativeRootKey)
             defaults.set(pickedFolder.lastPathComponent, forKey: displayNameKey)
+            let root = gameRootRelativePath.isEmpty
+                ? pickedFolder
+                : pickedFolder.appendingPathComponent(
+                    gameRootRelativePath, isDirectory: true)
+            let title = systemInfo(nearRoot: root)?
+                .info.gameTitle ?? ""
+            if title.isEmpty {
+                defaults.removeObject(forKey: gameTitleKey)
+            } else {
+                defaults.set(title, forKey: gameTitleKey)
+            }
             recordRecent(bookmark: data,
                          displayName: pickedFolder.lastPathComponent,
                          relativePath: gameRootRelativePath,
-                         engine: engine)
+                         engine: engine, title: title)
         } catch {
             NSLog("RMPlayer: bookmark save failed: \(error)")
         }
@@ -85,10 +177,17 @@ final class GameStore {
     // folder was re-picked manually.
 
     struct RecentGame {
-        var displayName: String
+        var displayName: String   // picked folder name
+        var title: String = ""    // System.json gameTitle
         var relativePath: String
         var engine: String
         var lastPlayed: Date
+
+        /// What the library shows: real game title first,
+        /// folder name only when the title is unknown.
+        var displayTitle: String {
+            title.isEmpty ? displayName : title
+        }
     }
 
     private func recentEntries() -> [[String: Any]] {
@@ -100,6 +199,7 @@ final class GameStore {
         recentEntries().map {
             RecentGame(
                 displayName: $0["name"] as? String ?? "?",
+                title: $0["title"] as? String ?? "",
                 relativePath: $0["rel"] as? String ?? "",
                 engine: $0["engine"] as? String ?? "",
                 lastPlayed: Date(timeIntervalSince1970:
@@ -108,14 +208,26 @@ final class GameStore {
     }
 
     private func recordRecent(bookmark: Data, displayName: String,
-                              relativePath: String, engine: String) {
-        var entries = recentEntries().filter {
+                              relativePath: String, engine: String,
+                              title: String = "") {
+        let existing = recentEntries()
+        // Keep a previously learned title when this record
+        // pass could not read System.json (e.g. iCloud file
+        // not downloaded yet) instead of forgetting it.
+        let keptTitle = title.isEmpty
+            ? (existing.first {
+                ($0["name"] as? String) == displayName &&
+                ($0["rel"] as? String) == relativePath
+              }?["title"] as? String ?? "")
+            : title
+        var entries = existing.filter {
             !(($0["name"] as? String) == displayName &&
               ($0["rel"] as? String) == relativePath)
         }
         entries.insert([
             "bookmark": bookmark,
             "name": displayName,
+            "title": keptTitle,
             "rel": relativePath,
             "engine": engine,
             "played": Date().timeIntervalSince1970,
@@ -153,14 +265,27 @@ final class GameStore {
             bookmark = fresh
         }
         beginAccessing(url)
+        let root = rel.isEmpty
+            ? url
+            : url.appendingPathComponent(rel, isDirectory: true)
+        var title = entries[index]["title"] as? String ?? ""
+        if title.isEmpty {
+            title = systemInfo(nearRoot: root)?
+                .info.gameTitle ?? ""
+        }
         let defaults = UserDefaults.standard
         defaults.set(bookmark, forKey: bookmarkKey)
         defaults.set(rel, forKey: relativeRootKey)
         defaults.set(name, forKey: displayNameKey)
+        if title.isEmpty {
+            defaults.removeObject(forKey: gameTitleKey)
+        } else {
+            defaults.set(title, forKey: gameTitleKey)
+        }
         recordRecent(bookmark: bookmark, displayName: name,
-                     relativePath: rel, engine: engine)
-        if rel.isEmpty { return url }
-        return url.appendingPathComponent(rel, isDirectory: true)
+                     relativePath: rel, engine: engine,
+                     title: title)
+        return root
     }
 
     /// Remove one recent entry (record only; game files and
@@ -185,6 +310,7 @@ final class GameStore {
         var items = recents.enumerated().compactMap {
             (i, g) -> (index: Int, game: RecentGame)? in
             if q.isEmpty
+                || g.displayTitle.lowercased().contains(q)
                 || g.displayName.lowercased().contains(q)
                 || g.engine.lowercased().contains(q) {
                 return (i, g)
@@ -193,8 +319,8 @@ final class GameStore {
         }
         if sortMode == 1 {
             items.sort {
-                $0.game.displayName.localizedCompare(
-                    $1.game.displayName) == .orderedAscending
+                $0.game.displayTitle.localizedCompare(
+                    $1.game.displayTitle) == .orderedAscending
             }
         } else {
             items.sort {
@@ -219,7 +345,14 @@ final class GameStore {
         func add(_ p: String) {
             if !paths.contains(p) { paths.append(p) }
         }
-        let imageExts = ["png", "jpg", "jpeg", "webp"]
+        // Encrypted MV/MZ title art ships as .rpgmvp (or
+        // png_): v2.3 only tried plain extensions, so an
+        // encrypted game's cover never loaded and the card
+        // kept the placeholder (device screenshot). Plain
+        // first (a real png beats a stale encrypted copy),
+        // encrypted after; coverResult decrypts those.
+        let imageExts = ["png", "jpg", "jpeg", "webp",
+                         "rpgmvp", "png_"]
         func named(_ dir: String, _ name: String?) {
             guard let name = name, !name.isEmpty else {
                 return
@@ -275,19 +408,45 @@ final class GameStore {
         return (root, started)
     }
 
-    /// Cover image file data for a recent game, or nil.
-    /// Reads System.json (small) + title folder listings;
-    /// any failure is silent (placeholder in UI). Call off
-    /// the main thread; files can be a few MB.
-    func coverData(forRecentAt index: Int) -> Data? {
+    struct CoverResult {
+        var data: Data?
+        var title: String?
+        var diagnostic: String
+    }
+
+    /// Cover image for a recent game + learned gameTitle +
+    /// a diagnostic line explaining the outcome. Reads
+    /// System.json (small) + title folder listings; tries
+    /// the recorded root and www/WWW sub-roots; decrypts
+    /// .rpgmvp/png_ title art natively (16-byte header +
+    /// XOR key, same as encrypted audio). Call off the
+    /// main thread; files can be a few MB.
+    func coverResult(forRecentAt index: Int) -> CoverResult {
+        let entries = recentEntries()
+        let folderName = entries.indices.contains(index)
+            ? (entries[index]["name"] as? String ?? "?") : "?"
+        let rel = entries.indices.contains(index)
+            ? (entries[index]["rel"] as? String ?? "") : ""
+        func finish(_ data: Data?, _ title: String?,
+                    _ diag: String) -> CoverResult {
+            let line = "cover[\(folderName) rel=\(rel.isEmpty ? "(root)" : rel)] \(diag)"
+            UserDefaults.standard.set(
+                line, forKey: coverDiagnosticKey)
+            if let title = title, !title.isEmpty,
+               entries.indices.contains(index) {
+                persistTitle(title, forRecentAt: index)
+            }
+            return CoverResult(data: data, title: title,
+                               diagnostic: line)
+        }
         guard let (root, started) = recentRoot(at: index)
-        else { return nil }
+        else {
+            return finish(nil, nil,
+                "FAIL bookmark unresolvable")
+        }
         defer {
             if started {
-                // Stop on the picked folder, not the root.
                 var url = root
-                let rel = recentEntries()[index]["rel"]
-                    as? String ?? ""
                 if !rel.isEmpty {
                     for _ in rel.split(separator: "/") {
                         url.deleteLastPathComponent()
@@ -296,37 +455,91 @@ final class GameStore {
                 url.stopAccessingSecurityScopedResource()
             }
         }
-        let fm = FileManager.default
-        var title1: String?
-        var title2: String?
-        if let data = try? Data(contentsOf: root
-                .appendingPathComponent("data/System.json")),
-           let obj = try? JSONSerialization.jsonObject(
-                with: data) as? [String: Any] {
-            title1 = obj["title1Name"] as? String
-            title2 = obj["title2Name"] as? String
+        guard let (gameRoot, info) = systemInfo(
+            nearRoot: root) else {
+            return finish(nil, nil,
+                "FAIL no data/System.json at root or www/WWW"
+                + " sub-root (bookmark access or wrong root?)")
         }
+        let viaWww = gameRoot != root
+        let fm = FileManager.default
         func listing(_ dir: String) -> [String] {
             (try? fm.contentsOfDirectory(
-                atPath: root.appendingPathComponent(dir).path))
-                ?? []
+                atPath: gameRoot.appendingPathComponent(
+                    dir).path)) ?? []
         }
         let candidates = Self.coverCandidatePaths(
-            title1: title1, title2: title2,
+            title1: info.title1Name, title2: info.title2Name,
             titles1Listing: listing("img/titles1"),
             titlesListing: listing("img/titles"))
+        var notes: [String] = []
         for path in candidates {
-            let file = root.appendingPathComponent(path)
-            if let attrs = try? fm.attributesOfItem(
+            let file = gameRoot.appendingPathComponent(path)
+            guard let attrs = try? fm.attributesOfItem(
                     atPath: file.path),
-               let size = attrs[.size] as? NSNumber,
-               size.int64Value > 0,
-               size.int64Value < 32 * 1024 * 1024,
-               let data = try? Data(contentsOf: file) {
-                return data
+                  let size = attrs[.size] as? NSNumber,
+                  size.int64Value > 0 else { continue }
+            if size.int64Value >= 32 * 1024 * 1024 {
+                notes.append("\(path) too large")
+                continue
             }
+            guard let raw = try? Data(contentsOf: file)
+            else {
+                notes.append("\(path) unreadable")
+                continue
+            }
+            let ext = (path as NSString).pathExtension
+                .lowercased()
+            if ext == "rpgmvp" || ext == "png_" {
+                guard let key = info.encryptionKey,
+                      let plain = NativeAudioFallbackPlayer
+                        .decryptMVEncrypted(raw, keyHex: key)
+                else {
+                    notes.append(
+                        "\(path) encrypted but decrypt failed"
+                        + " (key \(info.encryptionKey == nil ? "missing" : "bad"))")
+                    continue
+                }
+                return finish(plain, info.gameTitle,
+                    "OK \(path) decrypted \(plain.count)B"
+                    + (viaWww ? " via www sub-root" : ""))
+            }
+            return finish(raw, info.gameTitle,
+                "OK \(path) \(raw.count)B"
+                + (viaWww ? " via www sub-root" : ""))
         }
-        return nil
+        return finish(nil, info.gameTitle,
+            "FAIL no cover file; title1=\(info.title1Name ?? "nil")"
+            + " candidates=\(candidates.count)"
+            + (notes.isEmpty ? ""
+               : " notes=" + notes.joined(separator: "; ")))
+    }
+
+    /// Cover image file data only (legacy wrapper).
+    func coverData(forRecentAt index: Int) -> Data? {
+        coverResult(forRecentAt: index).data
+    }
+
+    /// Store a learned gameTitle on a recent entry (and on
+    /// the current-game keys when it is the current game).
+    private func persistTitle(_ title: String,
+                              forRecentAt index: Int) {
+        var entries = recentEntries()
+        guard entries.indices.contains(index),
+              (entries[index]["title"] as? String) != title
+        else { return }
+        entries[index]["title"] = title
+        UserDefaults.standard.set(
+            entries, forKey: recentGamesKey)
+        let isCurrent = (entries[index]["name"] as? String)
+            == savedDisplayName
+            && (entries[index]["rel"] as? String ?? "")
+            == (UserDefaults.standard.string(
+                forKey: relativeRootKey) ?? "")
+        if isCurrent {
+            UserDefaults.standard.set(
+                title, forKey: gameTitleKey)
+        }
     }
 
     func clearSavedGame() {
@@ -335,6 +548,7 @@ final class GameStore {
         defaults.removeObject(forKey: bookmarkKey)
         defaults.removeObject(forKey: relativeRootKey)
         defaults.removeObject(forKey: displayNameKey)
+        defaults.removeObject(forKey: gameTitleKey)
     }
 
     /// Resolves the bookmark and starts security-scoped access.
@@ -597,5 +811,70 @@ final class GameStore {
             unit += 1
         }
         return unit == 0 ? "\(bytes) B" : String(format: "%.1f %@", value, units[unit])
+    }
+}
+
+/// Per-game memory that the WebAudio output route dies on
+/// backgrounding and only the native player recovers it
+/// (v2.4). Recorded ONLY after the full proof chain
+/// (peak=0 -> hard reset -> still peak=0 -> native
+/// takeover playing); later foreground returns for that
+/// game skip sampling + hard reset and go straight to
+/// native (~1s to audible instead of several seconds).
+/// Keyed by the same identitySeed as saves (folder name +
+/// relative root), so games stay independent. The user
+/// can disable the memory or clear it in 设置.
+enum NativeAudioMemory {
+    static let storeKey = "nativeAudioMemoryV1"
+    static let enabledKey = "nativeAudioMemoryEnabled"
+
+    static func isEnabled(
+        _ defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: enabledKey) as? Bool ?? true
+    }
+
+    static func setEnabled(
+        _ on: Bool,
+        _ defaults: UserDefaults = .standard) {
+        defaults.set(on, forKey: enabledKey)
+    }
+
+    private static func store(
+        _ defaults: UserDefaults) -> [String: Double] {
+        defaults.dictionary(forKey: storeKey)?
+            .compactMapValues { ($0 as? NSNumber)?.doubleValue }
+            ?? [:]
+    }
+
+    static func isRemembered(
+        identity: String?,
+        _ defaults: UserDefaults = .standard) -> Bool {
+        guard let identity = identity, !identity.isEmpty,
+              isEnabled(defaults) else { return false }
+        return store(defaults)[identity] != nil
+    }
+
+    static func record(
+        identity: String?,
+        _ defaults: UserDefaults = .standard) {
+        guard let identity = identity, !identity.isEmpty
+        else { return }
+        var dict = store(defaults)
+        dict[identity] = Date().timeIntervalSince1970
+        defaults.set(dict, forKey: storeKey)
+    }
+
+    static func count(
+        _ defaults: UserDefaults = .standard) -> Int {
+        store(defaults).count
+    }
+
+    /// Returns how many games were forgotten.
+    @discardableResult
+    static func clearAll(
+        _ defaults: UserDefaults = .standard) -> Int {
+        let n = store(defaults).count
+        defaults.removeObject(forKey: storeKey)
+        return n
     }
 }

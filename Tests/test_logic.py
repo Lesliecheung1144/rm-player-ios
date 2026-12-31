@@ -307,9 +307,9 @@ def main():
     pbx = open(os.path.join(os.path.dirname(swift_path), "..",
                             "RMPlayer.xcodeproj", "project.pbxproj"),
                encoding="utf-8").read()
-    check("version 2.3 build 30 (both configs)",
-          pbx.count("MARKETING_VERSION = 2.3;") == 2
-          and pbx.count("CURRENT_PROJECT_VERSION = 30;") == 2)
+    check("version 2.4 build 31 (both configs)",
+          pbx.count("MARKETING_VERSION = 2.4;") == 2
+          and pbx.count("CURRENT_PROJECT_VERSION = 31;") == 2)
     check("memory: webcontent termination reload + warning + reason",
           "webViewWebContentProcessDidTerminate" in swift
           and "webcontent-killed" in swift
@@ -539,7 +539,7 @@ def main():
                       encoding="utf-8").read()
     check("home UI: two tabs + native lists + settings moved",
           "UITabBarController" in home_swift
-          and '"读取"' in home_swift and '"设置"' in home_swift
+          and '"游戏库"' in home_swift and '"设置"' in home_swift
           and ".insetGrouped" in home_swift
           and "systemName:" in home_swift
           and "自定义按键" in home_swift
@@ -612,8 +612,8 @@ def main():
           and "NativeAudioPlayer.swift in Sources" in pbx
           and "RMVorbisDecode.c in Sources" in pbx
           and "SWIFT_OBJC_BRIDGING_HEADER" in pbx
-          and "MARKETING_VERSION = 2.3" in pbx
-          and "CURRENT_PROJECT_VERSION = 30" in pbx)
+          and "MARKETING_VERSION = 2.4" in pbx
+          and "CURRENT_PROJECT_VERSION = 31" in pbx)
     check("v2.3 native trigger/sync/setting/menu",
           "native-fallback-start" in swift
           and "__rmStartNativeAudio" in swift
@@ -624,7 +624,7 @@ def main():
           and "nativeAudioFallbackEnabled" in swift
           and "原生音频兜底" in swift
           and "原生音频兜底" in home_swift
-          and "[2, 4, 2, 7, 1, 2]" in home_swift)
+          and "[2, 4, 2, 9, 1, 2]" in home_swift)
     check("v2.3 analyser zero-gain pull + no premature audio-ok",
           "tapSink.gain.value = 0" in swift
           and "fallback-peak-verified" in swift
@@ -2486,7 +2486,8 @@ setTimeout(() => {
         paths = []
         def add(p):
             if p not in paths: paths.append(p)
-        exts = ["png", "jpg", "jpeg", "webp"]
+        exts = ["png", "jpg", "jpeg", "webp",
+                "rpgmvp", "png_"]
         def named(d, n):
             if not n: return
             if "." in n: add(f"{d}/{n}")
@@ -2557,6 +2558,154 @@ setTimeout(() => {
     check("audio session playback+mixWithOthers (Empo shape)",
           app_swift.count("mixWithOthers") >= 3
           and ".playback" in app_swift)
+
+
+    # --- v2.4: native-audio memory (mirror NativeAudioMemory) ---
+    class MemMirror:
+        def __init__(self):
+            self.store = {}
+            self.enabled = True
+        def is_remembered(self, identity):
+            return bool(identity) and self.enabled \
+                and identity in self.store
+        def record(self, identity):
+            if identity:
+                self.store[identity] = 1.0
+        def clear(self):
+            n = len(self.store)
+            self.store = {}
+            return n
+    mem = MemMirror()
+    check("memory: unknown game not remembered",
+          not mem.is_remembered("1|www"))
+    mem.record("1|www")
+    check("memory: recorded game remembered, other not",
+          mem.is_remembered("1|www")
+          and not mem.is_remembered("other|www")
+          and not mem.is_remembered(None)
+          and not mem.is_remembered(""))
+    mem.enabled = False
+    check("memory: disabled switch blocks fast path",
+          not mem.is_remembered("1|www"))
+    mem.enabled = True
+    check("memory: clear forgets all + counts",
+          mem.clear() == 1 and not mem.is_remembered("1|www"))
+    check("memory: swift store + proof-only recording",
+          "enum NativeAudioMemory" in store_swift
+          and "nativeAudioMemoryV1" in store_swift
+          and 'why == "peak-zero-after-hard-reset"' in swift
+          and "NativeAudioMemory.record" in swift
+          and "NativeAudioMemory.isRemembered" in swift
+          and "记住原生兜底（加速恢复）" in home_swift
+          and "清除兜底记忆" in home_swift)
+    check("fast path: JS entry + native gate + elapsed log",
+          "__rmFastNativeResume" in swift
+          and "remembered-fast-path" in swift
+          and "fastNative=remembered" in swift
+          and "audio recovery elapsed=" in swift
+          and "recoveryElapsedMs=" in swift
+          and "[0.05, 1.2]" in swift)
+    check("first verdict shortened, silent needs full window",
+          "samples >= 6" in swift
+          and "samples >= 3 && peak >= 0.001" in swift
+          and "over 1.2s" not in swift)
+
+    # --- v2.4: cover encrypted + www sub-root + gameTitle ---
+    cp2 = cover_paths("Title", None, ["Title.rpgmvp"],
+                      ["Other.png_"])
+    check("cover candidates include encrypted variants",
+          "img/titles1/Title.rpgmvp" in cp2
+          and "img/titles1/Title.png_" in cp2
+          and cp2.index("img/titles1/Title.png")
+              < cp2.index("img/titles1/Title.rpgmvp"))
+    check("cover listing keeps encrypted, drops junk",
+          "img/titles/Other.png_" in cp2
+          and not any(x.endswith(".txt") for x in cp2))
+    def parse_system(data):
+        try:
+            obj = json.loads(data)
+        except Exception:
+            return {}
+        out = {}
+        for k in ("gameTitle", "title1Name", "title2Name",
+                  "encryptionKey"):
+            v = obj.get(k)
+            v = v.strip() if isinstance(v, str) else None
+            out[k] = v or None
+        return out
+    si = parse_system(json.dumps(
+        {"gameTitle": " 希尔丝大冒险 ", "title1Name": "Title",
+         "encryptionKey": "0123456789abcdef" * 2}))
+    check("system.json gameTitle/title/key parsed+trimmed",
+          si["gameTitle"] == "希尔丝大冒险"
+          and si["title1Name"] == "Title"
+          and len(si["encryptionKey"]) == 32)
+    check("system.json empty title counts missing",
+          parse_system('{"gameTitle": "  "}')["gameTitle"]
+          is None
+          and parse_system("not json") == {})
+    def display_title(folder, title):
+        return title if title else folder
+    check("display title prefers gameTitle over folder '1'",
+          display_title("1", "希尔丝大冒险") == "希尔丝大冒险"
+          and display_title("1", "") == "1")
+    # decrypt mirror: 16B header + first 16 payload XOR key
+    key_hex = "0123456789abcdef" * 2
+    key = bytes.fromhex(key_hex)
+    plain_png = b"\x89PNG" + bytes(range(60))
+    enc = b"RPGMV" + b"\x00" * 11 + bytes(
+        b ^ key[i] if i < 16 else b
+        for i, b in enumerate(plain_png))
+    def decrypt_mv(data, kh):
+        if len(data) <= 16 or len(kh) < 32:
+            return None
+        k = bytes.fromhex(kh[:32])
+        out = bytearray(data[16:])
+        for i in range(min(16, len(out))):
+            out[i] ^= k[i]
+        return bytes(out)
+    check("rpgmvp cover decrypt roundtrip",
+          decrypt_mv(enc, key_hex) == plain_png
+          and decrypt_mv(b"short", key_hex) is None)
+    check("cover swift: decrypt + www roots + diagnostic",
+          "coverResult" in store_swift
+          and "decryptMVEncrypted" in store_swift
+          and "coverRootCandidates" in store_swift
+          and '"www"' in store_swift
+          and "lastCoverDiagnostic" in store_swift
+          and "noteLibraryDiagnostic" in swift
+          and "gameTitle" in store_swift
+          and "displayTitle" in store_swift
+          and "savedDisplayTitle" in home_swift)
+
+    # --- v2.4: library UI fixes ---
+    check("tabs symmetric 游戏库/设置 + labeled toolbar",
+          'title: "游戏库"' in home_swift
+          and 'title: "设置"' in home_swift
+          and 'label: "导入"' in home_swift
+          and 'label: "排序"' in home_swift
+          and 'label: "诊断"' in home_swift
+          and "imagePlacement = .top" in home_swift)
+    check("hero button below subtitle, estimated heights",
+          "button.topAnchor.constraint(" in home_swift
+          and "greaterThanOrEqualTo: detailLabel.bottomAnchor"
+              in home_swift
+          and ".estimated(256)" in home_swift
+          and ".estimated(212)" in home_swift
+          and ".absolute(210)" not in home_swift
+          and "adjustsFontForContentSizeCategory = true"
+              in home_swift)
+    check("status cleared after discovery + long hint",
+          "setLibraryStatus(nil)" in swift
+          and "还在查找游戏根目录" in swift
+          and "statusLabel.isHidden" in home_swift)
+    check("search empty state + clear search",
+          "没有找到" in home_swift
+          and "清除搜索" in home_swift
+          and "搜索结果" in home_swift)
+    check("hero cover from current record not filtered grid",
+          "coverImage(forRecentIndex: 0" in home_swift
+          and "items.first.flatMap" not in home_swift)
 
     # --- injected JS segments: raw-string + syntax + execution ---
     # Root cause 2026-12-30: bootstrap was the only injected

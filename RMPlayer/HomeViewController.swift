@@ -1,6 +1,6 @@
 import UIKit
 
-/// Home UI (v2.0): two native tabs -- 读取 (library) and
+/// Home UI (v2.0): two native tabs -- 游戏库 (library) and
 /// 设置 (settings). Apple-native styling only: inset
 /// grouped lists, SF Symbols, system colors/fonts,
 /// switches and sliders; adapts to dark mode, safe areas
@@ -21,9 +21,10 @@ final class HomeViewController: UITabBarController {
         let libraryNav = UINavigationController(
             rootViewController: library)
         libraryNav.tabBarItem = UITabBarItem(
-            title: "读取",
-            image: UIImage(systemName: "folder"),
-            selectedImage: UIImage(systemName: "folder.fill"))
+            title: "游戏库",
+            image: UIImage(systemName: "gamecontroller"),
+            selectedImage: UIImage(
+                systemName: "gamecontroller.fill"))
         let settingsNav = UINavigationController(
             rootViewController: settings)
         settingsNav.tabBarItem = UITabBarItem(
@@ -195,7 +196,7 @@ private final class ChoiceViewController: UITableViewController {
     }
 }
 
-// MARK: - 读取 (library)
+// MARK: - 游戏库 (library)
 //
 // v2.2 redesign. Diagnosis of the v2.0/v2.1 table: it was
 // a settings-style list, not a game library -- "继续游戏"
@@ -228,10 +229,16 @@ private final class LibraryViewController: UIViewController,
     private var items: [(index: Int, game: GameStore.RecentGame)] = []
     private let coverCache = NSCache<NSString, UIImage>()
     private var coverLoading: Set<String> = []
+    /// Failed cover loads retry at most every 60s (a
+    /// missing/encrypted cover must not spin the disk on
+    /// every cell reuse), and log their reason once.
+    private var coverFailedAt: [String: Date] = [:]
+    private var coverLogged: Set<String> = []
+    private var sortButton: UIButton?
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "RM Player"
+        title = "游戏库"
         view.backgroundColor = .systemGroupedBackground
         navigationController?.navigationBar
             .prefersLargeTitles = true
@@ -244,22 +251,43 @@ private final class LibraryViewController: UIViewController,
         navigationItem.searchController = search
         navigationItem.hidesSearchBarWhenScrolling = false
 
-        let importItem = UIBarButtonItem(
-            image: UIImage(systemName: "folder.badge.plus"),
-            style: .plain, target: self,
+        // Icon + text label (v2.4): three bare icons in the
+        // corner were unguessable (device screenshot).
+        func labeledItem(symbol: String, label: String,
+                         action: Selector)
+            -> (UIBarButtonItem, UIButton) {
+            var config = UIButton.Configuration.plain()
+            config.image = UIImage(systemName: symbol)
+            config.title = label
+            config.imagePlacement = .top
+            config.imagePadding = 1
+            config.contentInsets = NSDirectionalEdgeInsets(
+                top: 2, leading: 4, bottom: 2, trailing: 4)
+            config.titleTextAttributesTransformer =
+                UIConfigurationTextAttributesTransformer {
+                    var attrs = $0
+                    attrs.font = .systemFont(ofSize: 10)
+                    return attrs
+                }
+            let button = UIButton(configuration: config)
+            button.addTarget(self, action: action,
+                             for: .touchUpInside)
+            button.accessibilityLabel = label
+            button.widthAnchor.constraint(
+                greaterThanOrEqualToConstant: 44).isActive = true
+            return (UIBarButtonItem(customView: button),
+                    button)
+        }
+        let (importItem, _) = labeledItem(
+            symbol: "folder.badge.plus", label: "导入",
             action: #selector(importTapped))
-        importItem.accessibilityLabel = "选择游戏文件夹"
-        let sortItem = UIBarButtonItem(
-            image: UIImage(
-                systemName: "arrow.up.arrow.down"),
-            style: .plain, target: self,
+        let (sortItem, sortBtn) = labeledItem(
+            symbol: "arrow.up.arrow.down", label: "排序",
             action: #selector(sortTapped))
-        sortItem.accessibilityLabel = "排序"
-        let diagItem = UIBarButtonItem(
-            image: UIImage(systemName: "stethoscope"),
-            style: .plain, target: self,
+        sortButton = sortBtn
+        let (diagItem, _) = labeledItem(
+            symbol: "stethoscope", label: "诊断",
             action: #selector(diagTapped))
-        diagItem.accessibilityLabel = "诊断信息"
         navigationItem.rightBarButtonItems =
             [importItem, sortItem, diagItem]
 
@@ -289,6 +317,8 @@ private final class LibraryViewController: UIViewController,
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0
         statusLabel.textAlignment = .center
+        statusLabel.isHidden = true
+        statusLabel.adjustsFontForContentSizeCategory = true
         view.addSubview(statusLabel)
         view.addSubview(activity)
 
@@ -334,7 +364,11 @@ private final class LibraryViewController: UIViewController,
     }
 
     func setStatus(_ message: String?) {
-        if isViewLoaded { statusLabel.text = message }
+        guard isViewLoaded else { return }
+        let text = message?.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        statusLabel.text = text
+        statusLabel.isHidden = (text?.isEmpty != false)
     }
 
     func setBusy(_ busy: Bool) {
@@ -372,8 +406,8 @@ private final class LibraryViewController: UIViewController,
         alert.addAction(UIAlertAction(
             title: "取消", style: .cancel))
         if let pop = alert.popoverPresentationController {
-            pop.barButtonItem = navigationItem
-                .rightBarButtonItems?[1]
+            pop.sourceView = sortButton
+            pop.sourceRect = sortButton?.bounds ?? .zero
         }
         present(alert, animated: true)
     }
@@ -393,7 +427,7 @@ private final class LibraryViewController: UIViewController,
                 let group = NSCollectionLayoutGroup.horizontal(
                     layoutSize: NSCollectionLayoutSize(
                         widthDimension: .fractionalWidth(1),
-                        heightDimension: .absolute(210)),
+                        heightDimension: .estimated(256)),
                     subitems: [item])
                 let s = NSCollectionLayoutSection(group: group)
                 s.contentInsets = NSDirectionalEdgeInsets(
@@ -412,7 +446,7 @@ private final class LibraryViewController: UIViewController,
             let group = NSCollectionLayoutGroup.horizontal(
                 layoutSize: NSCollectionLayoutSize(
                     widthDimension: .fractionalWidth(1),
-                    heightDimension: .absolute(196)),
+                    heightDimension: .estimated(212)),
                 subitems: [item])
             let s = NSCollectionLayoutSection(group: group)
             s.contentInsets = NSDirectionalEdgeInsets(
@@ -457,8 +491,12 @@ private final class LibraryViewController: UIViewController,
             .dequeueReusableSupplementaryView(
                 ofKind: kind, withReuseIdentifier: "header",
                 for: indexPath) as! SectionHeader
-        header.label.text = items.isEmpty
-            ? "游戏库" : "最近游戏（长按更多操作）"
+        if items.isEmpty {
+            header.label.text = searchText.isEmpty
+                ? "游戏库" : "搜索结果"
+        } else {
+            header.label.text = "最近游戏（长按更多操作）"
+        }
         return header
     }
 
@@ -477,8 +515,27 @@ private final class LibraryViewController: UIViewController,
             let cell = collectionView.dequeueReusableCell(
                 withReuseIdentifier: "empty",
                 for: indexPath) as! EmptyCell
-            cell.onImport = { [weak self] in
-                self?.host?.pickFolderFromHome()
+            if searchText.isEmpty {
+                cell.configure(
+                    message: "还没有游戏\n选择游戏最外层文件夹"
+                        + "即可，壳会自动查找游戏根目录，"
+                        + "文件在原位置读取不复制。",
+                    buttonTitle: "选择游戏文件夹")
+                cell.onImport = { [weak self] in
+                    self?.host?.pickFolderFromHome()
+                }
+            } else {
+                cell.configure(
+                    message: "没有找到「\(searchText)」\n"
+                        + "换个关键词，或清除搜索看全部游戏。",
+                    buttonTitle: "清除搜索")
+                cell.onImport = { [weak self] in
+                    guard let self = self else { return }
+                    self.searchText = ""
+                    self.navigationItem.searchController?
+                        .searchBar.text = ""
+                    self.reload()
+                }
             }
             return cell
         }
@@ -487,9 +544,10 @@ private final class LibraryViewController: UIViewController,
             withReuseIdentifier: "game",
             for: indexPath) as! GameGridCell
         cell.configure(
-            name: item.game.displayName,
+            name: item.game.displayTitle,
             detail: detailText(for: item.game),
-            cover: coverImage(for: item))
+            cover: coverImage(forRecentIndex: item.index,
+                              game: item.game))
         return cell
     }
 
@@ -497,6 +555,9 @@ private final class LibraryViewController: UIViewController,
         for game: GameStore.RecentGame) -> String {
         var parts: [String] = []
         if !game.engine.isEmpty { parts.append(game.engine) }
+        if game.displayTitle != game.displayName {
+            parts.append("文件夹「\(game.displayName)」")
+        }
         if game.lastPlayed.timeIntervalSince1970 > 0 {
             let f = DateFormatter()
             f.dateFormat = "MM-dd HH:mm"
@@ -506,32 +567,45 @@ private final class LibraryViewController: UIViewController,
     }
 
     private func configureHero(_ cell: HeroCell) {
-        let name = GameStore.shared.savedDisplayName
+        let name = GameStore.shared.savedDisplayTitle
+        let folder = GameStore.shared.savedDisplayName
         let running = host?.isGameRunning == true
             && host?.pageLoaded == true
-        var detail = ""
+        var detailParts: [String] = []
         if let engine = host?.lastCandidate?.engine,
            !engine.isEmpty {
-            detail = engine
+            detailParts.append(engine)
         } else if let first = GameStore.shared
             .recentGames.first, !first.engine.isEmpty {
-            detail = first.engine
+            detailParts.append(first.engine)
+        }
+        if let name = name, let folder = folder,
+           name != folder {
+            detailParts.append("文件夹「\(folder)」")
         }
         if let counts = host?.lastCandidate?.subdirCounts,
            let img = counts["img"], img >= 0 {
-            detail += detail.isEmpty ? "" : " · "
-            detail += "图片 \(img) 张"
+            detailParts.append("图片 \(img) 张")
+        }
+        // Hero cover comes from the current game record
+        // (recent index 0), NOT the search-filtered grid
+        // items: filtering used to blank/swap the cover.
+        let cover: UIImage?
+        if let first = GameStore.shared.recentGames.first {
+            cover = coverImage(forRecentIndex: 0, game: first)
+        } else {
+            cover = nil
         }
         cell.configure(
             name: name ?? "尚未选择游戏",
             detail: name == nil
-                ? "点右上角文件夹图标，或下方按钮选择"
+                ? "点右上角「导入」，或下方按钮选择"
                   + "游戏最外层文件夹"
-                : detail,
+                : detailParts.joined(separator: " · "),
             buttonTitle: name == nil
                 ? "选择游戏文件夹"
                 : (running ? "回到游戏" : "继续游戏"),
-            cover: items.first.flatMap { coverImage(for: $0) })
+            cover: cover)
         cell.onAction = { [weak self] in
             guard let self = self else { return }
             if GameStore.shared.savedDisplayName == nil {
@@ -543,36 +617,58 @@ private final class LibraryViewController: UIViewController,
     }
 
     /// Async cover load with thumbnail cache; placeholder
-    /// (nil) until loaded, silent on failure.
+    /// (nil) until loaded. Failures are logged with their
+    /// reason (v2.4: silent failure left only a placeholder
+    /// icon) and retried at most every 60 seconds. A
+    /// learned gameTitle refreshes the library names.
     private func coverImage(
-        for item: (index: Int, game: GameStore.RecentGame))
-        -> UIImage? {
-        let key = (item.game.displayName + "|"
-            + item.game.relativePath) as NSString
+        forRecentIndex index: Int,
+        game: GameStore.RecentGame) -> UIImage? {
+        let keyString = game.displayName + "|"
+            + game.relativePath
+        let key = keyString as NSString
         if let cached = coverCache.object(forKey: key) {
             return cached
         }
-        let keyString = key as String
+        if let failedAt = coverFailedAt[keyString],
+           Date().timeIntervalSince(failedAt) < 60 {
+            return nil
+        }
         if !coverLoading.contains(keyString) {
             coverLoading.insert(keyString)
-            let index = item.index
             DispatchQueue.global(qos: .utility).async {
                 [weak self] in
-                let data = GameStore.shared
-                    .coverData(forRecentAt: index)
+                let result = GameStore.shared
+                    .coverResult(forRecentAt: index)
                 var thumb: UIImage?
-                if let data = data,
+                if let data = result.data,
                    let image = UIImage(data: data) {
                     thumb = Self.thumbnail(image, max: 480)
                 }
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     self.coverLoading.remove(keyString)
+                    if !self.coverLogged.contains(keyString) {
+                        self.coverLogged.insert(keyString)
+                        self.host?.noteLibraryDiagnostic(
+                            result.diagnostic)
+                    }
                     if let thumb = thumb {
                         self.coverCache.setObject(
                             thumb, forKey: key)
-                        self.collectionView.reloadData()
+                        self.coverFailedAt[keyString] = nil
+                    } else {
+                        self.coverFailedAt[keyString] = Date()
+                        if result.data != nil {
+                            self.host?.noteLibraryDiagnostic(
+                                result.diagnostic
+                                + " but UIImage decode failed")
+                        }
                     }
+                    // Reload either way: cover arrival, or a
+                    // learned gameTitle replacing the folder
+                    // name on hero + grid.
+                    self.reload()
                 }
             }
         }
@@ -638,7 +734,7 @@ private final class LibraryViewController: UIViewController,
 
     private func showInfo(for game: GameStore.RecentGame) {
         let alert = UIAlertController(
-            title: game.displayName,
+            title: game.displayTitle,
             message: detailText(for: game)
                 + "\n移除记录只删列表条目，不删游戏文件与存档。",
             preferredStyle: .alert)
@@ -682,12 +778,14 @@ private final class HeroCell: UICollectionViewCell {
         coverView.contentMode = .scaleAspectFill
         coverView.clipsToBounds = true
         coverView.backgroundColor = .tertiarySystemFill
-        nameLabel.font = .preferredFont(forTextStyle: .title2)
+        nameLabel.font = .preferredFont(forTextStyle: .title3)
         nameLabel.numberOfLines = 2
+        nameLabel.adjustsFontForContentSizeCategory = true
         detailLabel.font = .preferredFont(
             forTextStyle: .subheadline)
         detailLabel.textColor = .secondaryLabel
         detailLabel.numberOfLines = 2
+        detailLabel.adjustsFontForContentSizeCategory = true
         var config = UIButton.Configuration.filled()
         config.cornerStyle = .capsule
         config.image = UIImage(systemName: "play.fill")
@@ -709,8 +807,7 @@ private final class HeroCell: UICollectionViewCell {
             coverView.trailingAnchor.constraint(
                 equalTo: contentView.trailingAnchor),
             coverView.heightAnchor.constraint(
-                equalTo: contentView.heightAnchor,
-                multiplier: 0.52),
+                equalToConstant: 118),
             nameLabel.topAnchor.constraint(
                 equalTo: coverView.bottomAnchor, constant: 10),
             nameLabel.leadingAnchor.constraint(
@@ -727,6 +824,15 @@ private final class HeroCell: UICollectionViewCell {
                 equalTo: nameLabel.trailingAnchor),
             button.leadingAnchor.constraint(
                 equalTo: nameLabel.leadingAnchor),
+            // The button must sit BELOW the subtitle
+            // (v2.3 fixed 210pt card + bottom-pinned button
+            // covered half the subtitle). With an estimated
+            // group height the card grows instead: long
+            // names / large Dynamic Type push the button
+            // down, never over the text.
+            button.topAnchor.constraint(
+                greaterThanOrEqualTo: detailLabel.bottomAnchor,
+                constant: 10),
             button.bottomAnchor.constraint(
                 equalTo: contentView.bottomAnchor,
                 constant: -14),
@@ -768,10 +874,12 @@ private final class GameGridCell: UICollectionViewCell {
         nameLabel.font = .preferredFont(
             forTextStyle: .subheadline)
         nameLabel.numberOfLines = 2
+        nameLabel.adjustsFontForContentSizeCategory = true
         detailLabel.font = .preferredFont(
             forTextStyle: .caption1)
         detailLabel.textColor = .secondaryLabel
-        detailLabel.numberOfLines = 1
+        detailLabel.numberOfLines = 2
+        detailLabel.adjustsFontForContentSizeCategory = true
         for v in [coverView, nameLabel, detailLabel] {
             v.translatesAutoresizingMaskIntoConstraints = false
             contentView.addSubview(v)
@@ -800,6 +908,8 @@ private final class GameGridCell: UICollectionViewCell {
                 equalTo: nameLabel.leadingAnchor),
             detailLabel.trailingAnchor.constraint(
                 equalTo: nameLabel.trailingAnchor),
+            detailLabel.bottomAnchor.constraint(
+                lessThanOrEqualTo: contentView.bottomAnchor),
         ])
     }
 
@@ -821,6 +931,8 @@ private final class GameGridCell: UICollectionViewCell {
 
 private final class EmptyCell: UICollectionViewCell {
     var onImport: (() -> Void)?
+    private let label = UILabel()
+    private let button = UIButton(type: .system)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -828,17 +940,14 @@ private final class EmptyCell: UICollectionViewCell {
             systemName: "folder.badge.plus"))
         icon.tintColor = .tertiaryLabel
         icon.contentMode = .center
-        let label = UILabel()
-        label.text = "还没有游戏\n选择游戏最外层文件夹即可，"
-            + "壳会自动查找游戏根目录，文件在原位置读取不复制。"
         label.font = .preferredFont(forTextStyle: .body)
+        label.adjustsFontForContentSizeCategory = true
         label.textColor = .secondaryLabel
         label.numberOfLines = 0
         label.textAlignment = .center
         var config = UIButton.Configuration.filled()
         config.cornerStyle = .capsule
-        config.title = "选择游戏文件夹"
-        let button = UIButton(configuration: config)
+        button.configuration = config
         button.addAction(UIAction { [weak self] _ in
             self?.onImport?()
         }, for: .touchUpInside)
@@ -860,6 +969,12 @@ private final class EmptyCell: UICollectionViewCell {
             stack.trailingAnchor.constraint(
                 lessThanOrEqualTo: contentView.trailingAnchor,
                 constant: -24),
+            stack.topAnchor.constraint(
+                greaterThanOrEqualTo: contentView.topAnchor,
+                constant: 16),
+            stack.bottomAnchor.constraint(
+                lessThanOrEqualTo: contentView.bottomAnchor,
+                constant: -16),
             icon.heightAnchor.constraint(equalToConstant: 52),
             button.heightAnchor.constraint(equalToConstant: 44),
         ])
@@ -868,7 +983,13 @@ private final class EmptyCell: UICollectionViewCell {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    func configure(message: String, buttonTitle: String) {
+        label.text = message
+        button.configuration?.title = buttonTitle
+    }
 }
+
 // MARK: - 设置 (settings)
 
 private final class SettingsViewController: UITableViewController {
@@ -911,6 +1032,9 @@ private final class SettingsViewController: UITableViewController {
         case 3:
             return "禁用游戏作弊菜单默认开：搬运人添加的作弊"
                 + "脚本不运行，改用壳内作弊菜单；切换需重载。"
+                + "记住原生兜底：某游戏证明切后台后只能靠"
+                + "原生播放恢复声音后，下次回前台直接原生"
+                + "接管，不再等采样判定（约 1 秒出声）。"
         default:
             return nil
         }
@@ -919,7 +1043,7 @@ private final class SettingsViewController: UITableViewController {
     override func tableView(
         _ tableView: UITableView,
         numberOfRowsInSection section: Int) -> Int {
-        [2, 4, 2, 7, 1, 2][section]
+        [2, 4, 2, 9, 1, 2][section]
     }
 
     override func tableView(
@@ -1022,6 +1146,22 @@ private final class SettingsViewController: UITableViewController {
                 [weak self] on in
                 self?.host?.nativeAudioFallbackEnabled = on
             }
+        case (3, 7):
+            return switchCell(
+                tableView, title: "记住原生兜底（加速恢复）",
+                symbol: "bolt",
+                isOn: host.nativeAudioMemoryEnabled) {
+                [weak self] on in
+                self?.host?.nativeAudioMemoryEnabled = on
+            }
+        case (3, 8):
+            return makeCell(
+                tableView, title: "清除兜底记忆",
+                detail: host.nativeAudioMemoryCount > 0
+                    ? "\(host.nativeAudioMemoryCount) 个游戏"
+                    : "无",
+                symbol: "eraser",
+                accessory: .disclosureIndicator)
         case (4, 0):
             return makeCell(tableView, title: "清除存档数据…",
                             symbol: "trash",
@@ -1121,6 +1261,22 @@ private final class SettingsViewController: UITableViewController {
             }
             navigationController?.pushViewController(
                 choice, animated: true)
+        case (3, 8):
+            let alert = UIAlertController(
+                title: "清除兜底记忆？",
+                message: "已记住的 \(host.nativeAudioMemoryCount) "
+                    + "个游戏下次切后台回前台会重新走采样判定"
+                    + "（慢几秒），证明后会再次记住。",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(
+                title: "取消", style: .cancel))
+            alert.addAction(UIAlertAction(
+                title: "清除", style: .destructive) {
+                [weak self] _ in
+                self?.host?.clearNativeAudioMemory()
+                self?.reload()
+            })
+            present(alert, animated: true)
         case (4, 0):
             host.clearSavesFromSettings()
         default:

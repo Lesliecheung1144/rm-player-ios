@@ -19,6 +19,10 @@ final class GameViewController: UIViewController,
     private var previousTerminationReason = "unknown"
     private var nativeDiagnostics: [String] = []
     private var audioRecoverySequence = 0
+    /// First foreground trigger of the current recovery
+    /// cycle; elapsed-to-audible is logged when JS/native
+    /// confirms output (v2.4).
+    private var audioRecoveryStartedAt: Date?
     private var webContentTerminationCount = 0
     /// Outcome of the most recent background keep-alive:
     /// "unknown" (never backgrounded / manual recovery),
@@ -49,7 +53,7 @@ final class GameViewController: UIViewController,
     private var diagTextView: UITextView!
     private var statsTimer: Timer?
     var isGameRunning = false
-    /// v1.26 home UI (读取 / 设置 tabs) shown at launch and
+    /// v1.26 home UI (游戏库 / 设置 tabs) shown at launch and
     /// from the in-game menu; the game page stays alive
     /// underneath so returning home never loses progress.
     private var homeController: HomeViewController!
@@ -219,6 +223,35 @@ final class GameViewController: UIViewController,
         }
     }
 
+    /// Remember per game that only native takeover
+    /// recovers sound after backgrounding (v2.4), so the
+    /// next foreground return skips sampling + hard reset.
+    var nativeAudioMemoryEnabled: Bool {
+        get { NativeAudioMemory.isEnabled() }
+        set {
+            NativeAudioMemory.setEnabled(newValue)
+            recordNativeDiagnostic(
+                "native audio memory setting -> " +
+                (newValue ? "on" : "off"))
+        }
+    }
+
+    var nativeAudioMemoryCount: Int {
+        NativeAudioMemory.count()
+    }
+
+    func clearNativeAudioMemory() {
+        let n = NativeAudioMemory.clearAll()
+        recordNativeDiagnostic(
+            "native audio memory cleared (\(n) games)")
+    }
+
+    /// Library diagnostics (cover load outcome etc.) go
+    /// into the same native log the user can copy.
+    func noteLibraryDiagnostic(_ line: String) {
+        recordNativeDiagnostic(line)
+    }
+
     let nativeAudio = NativeAudioFallbackPlayer()
 
     var appVersionText: String {
@@ -291,8 +324,8 @@ final class GameViewController: UIViewController,
         buildHome()
         applyKeepAwake()
 
-        // v1.26: launch lands on the home UI （读取 / 设置）.
-        // A restored game is one tap away on the 读取 tab
+        // v1.26: launch lands on the home UI （游戏库 / 设置）.
+        // A restored game is one tap away on the 游戏库 tab
         // instead of auto-starting.
         if let root = GameStore.shared.restoreGameRoot(),
            FileManager.default.fileExists(
@@ -1517,6 +1550,14 @@ final class GameViewController: UIViewController,
       // sync; native owns decode + rendering.
       var __rmNativeActive = false;
       var __rmNativePending = false;
+      // Foreground-trigger timestamp for the recovery
+      // elapsed log (v2.4): set when a recovery/fast-path
+      // starts, reported when sound is confirmed.
+      var __rmRecoveryT0 = 0;
+      function __rmRecoveryElapsedMs() {
+        return __rmRecoveryT0
+          ? (Date.now() - __rmRecoveryT0) : -1;
+      }
       function __rmEncryptionKey() {
         try {
           if (window.Decrypter &&
@@ -1574,6 +1615,94 @@ final class GameViewController: UIViewController,
         return sent;
       }
       window.__rmStartNativeAudio = __rmStartNativeAudio;
+      // v2.4 fast path: this game already proved (peak=0
+      // + hard reset ineffective + native takeover
+      // playing, remembered natively per game) that the
+      // WebAudio route dies on backgrounding. Skip the
+      // resume/sample/hard-reset chain and hand BGM/BGS
+      // straight to the native player. Engine tracks are
+      // stopped first so a revived route cannot double
+      // with native; _current* are restored so track-sync
+      // hooks and the peak watch keep working (engine
+      // audible again still stops native). No current
+      // track -> fall back to the normal chain.
+      window.__rmFastNativeResume = function(reason, seq) {
+        __rmRecoveryT0 = Date.now();
+        __rmDiagLog('audio fast-native enter' +
+          (seq ? ' #' + seq : '') + ' reason=' + reason +
+          ' nativeActive=' + __rmNativeActive +
+          ' pending=' + __rmNativePending);
+        if (__rmNativeActive) {
+          __rmNotifyNativeAudio({
+            type: 'native-resume', why: reason });
+          __rmAudioNeedsReplay = false;
+          __rmDiagLog('audio: native already active; ' +
+            'resumed directly recoveryElapsedMs=' +
+            __rmRecoveryElapsedMs());
+          return 'ack' + (seq ? ' #' + seq : '') + ' ' +
+            reason + ' fast-native-resume';
+        }
+        if (__rmNativePending) {
+          return 'ack' + (seq ? ' #' + seq : '') + ' ' +
+            reason + ' fast-native-pending';
+        }
+        var am = window.AudioManager || {};
+        var hasTrack = (am._currentBgm &&
+            am._currentBgm.name) ||
+          (am._currentBgs && am._currentBgs.name);
+        if (!hasTrack || !__rmNativeAudioEnabled) {
+          __rmDiagLog('audio: fast-native unavailable ' +
+            '(track=' + !!hasTrack + ' enabled=' +
+            __rmNativeAudioEnabled +
+            '); normal recovery chain', 'warn');
+          return resumeAudio(reason, seq);
+        }
+        var bgmCopy = null, bgsCopy = null;
+        if (am._currentBgm) {
+          bgmCopy = {};
+          for (var k in am._currentBgm) {
+            bgmCopy[k] = am._currentBgm[k];
+          }
+        }
+        if (am._currentBgs) {
+          bgsCopy = {};
+          for (var k2 in am._currentBgs) {
+            bgsCopy[k2] = am._currentBgs[k2];
+          }
+        }
+        window.__rmFallbackStarting = true;
+        try {
+          if (typeof am.stopBgm === 'function') {
+            am.stopBgm();
+          }
+          if (typeof am.stopBgs === 'function') {
+            am.stopBgs();
+          }
+        } catch (e) {} finally {
+          window.__rmFallbackStarting = false;
+        }
+        if (bgmCopy) am._currentBgm = bgmCopy;
+        if (bgsCopy) am._currentBgs = bgsCopy;
+        __rmAudioNeedsReplay = false;
+        if (__rmStartNativeAudio('remembered-fast-path')) {
+          // Resume contexts in parallel for SE/engine
+          // state; BGM/BGS stay stopped engine-side, and
+          // SE rides native while it is active.
+          __rmCollectContexts().forEach(function(ctx) {
+            if (ctx.state !== 'running' && ctx.resume) {
+              try {
+                var pr = ctx.resume();
+                if (pr && pr.catch) pr.catch(function() {});
+              } catch (e) {}
+            }
+          });
+          return 'ack' + (seq ? ' #' + seq : '') + ' ' +
+            reason + ' fast-native-start';
+        }
+        __rmDiagLog('audio: fast-native start failed; ' +
+          'normal recovery chain', 'error');
+        return resumeAudio(reason, seq);
+      };
       // Native reports takeover result here. Only a
       // confirmed native start counts as output; the old
       // JS fallback sent audio-ok the moment it scheduled
@@ -1586,7 +1715,11 @@ final class GameViewController: UIViewController,
         __rmNativeActive = !!on;
         __rmDiagLog('audio: native fallback ' +
           (on ? 'ACTIVE' : 'inactive') + ' ' +
-          (detail || ''));
+          (detail || '') +
+          (on && __rmRecoveryT0
+            ? ' recoveryElapsedMs=' +
+              __rmRecoveryElapsedMs()
+            : ''));
         if (!on) {
           __rmDiagLog('audio: native fallback failed; ' +
             'JS fallback / reload prompt remain', 'error');
@@ -1711,6 +1844,30 @@ final class GameViewController: UIViewController,
         }
         var buf = new Float32Array(analyser.fftSize);
         var peak = 0, samples = 0;
+        var finished = false;
+        function finish() {
+          if (finished) return;
+          finished = true;
+          clearInterval(iv);
+          try { master.disconnect(analyser); } catch (e) {}
+          try { analyser.disconnect(); } catch (e) {}
+          try { if (tapSink) tapSink.disconnect(); }
+          catch (e) {}
+          __rmDiagLog('audio: output peak=' +
+            peak.toFixed(4) + ' over ' +
+            (samples / 10).toFixed(1) + 's' +
+            (label ? ' (' + label + ')' : ''));
+          done(peak);
+        }
+        // v2.4: 0.6s window (was 1.2s) and an early exit
+        // once audible signal is proven (>=0.001 over at
+        // least 0.3s), so a healthy game confirms fast and
+        // the silent verdict arrives sooner. A silent
+        // verdict still needs the whole window; BGM with a
+        // >0.6s silent gap could false-trigger, but that
+        // only costs one hard reset + re-verify, and the
+        // second sample must also be silent before native
+        // takeover -- no double audio either way.
         var iv = setInterval(function() {
           try {
             if (analyser.getFloatTimeDomainData) {
@@ -1727,23 +1884,17 @@ final class GameViewController: UIViewController,
               if (a > peak) peak = a;
             }
           } catch (e) {}
-          if (++samples >= 12) {
-            clearInterval(iv);
-            try { master.disconnect(analyser); } catch (e) {}
-            try { analyser.disconnect(); } catch (e) {}
-            try { if (tapSink) tapSink.disconnect(); }
-            catch (e) {}
-            __rmDiagLog('audio: output peak=' +
-              peak.toFixed(4) + ' over 1.2s' +
-              (label ? ' (' + label + ')' : ''));
-            done(peak);
+          samples++;
+          if ((samples >= 3 && peak >= 0.001) ||
+              samples >= 6) {
+            finish();
           }
         }, 100);
       }
       window.__rmSampleOutputPeak = __rmSampleOutputPeak;
       function __rmVerifyBgm(gen, alreadyForced, stage) {
         var delay = (typeof window.__rmVerifyDelayMs === 'number')
-          ? window.__rmVerifyDelayMs : 1000;
+          ? window.__rmVerifyDelayMs : 400;
         setTimeout(function() {
           if (gen !== __rmRecoveryGen) return;
           try {
@@ -1794,7 +1945,10 @@ final class GameViewController: UIViewController,
                   }
                   __rmDiagLog('audio: output signal present ' +
                     'at master gain (peak=' +
-                    peak.toFixed(4) + ', pre-destination; ' +
+                    peak.toFixed(4) +
+                    ' recoveryElapsedMs=' +
+                    __rmRecoveryElapsedMs() +
+                    ', pre-destination; ' +
                     'if still inaudible press 恢复声音 again ' +
                     'to escalate)');
                   __rmNotifyNativeAudio({ type: 'audio-ok',
@@ -1827,7 +1981,7 @@ final class GameViewController: UIViewController,
                   setTimeout(function() {
                     __rmForceRestartBgm('after-hard-reset');
                     __rmVerifyBgm(gen, true, 'after-hard-reset');
-                  }, 800);
+                  }, 400);
                   return;
                 }
                 if (stage !== 'fallback' && !__rmFallback.bgm &&
@@ -2371,6 +2525,7 @@ final class GameViewController: UIViewController,
         var gen = ++__rmRecoveryGen;
         __rmRecoveryActive = true;
         __rmRecoveryStartedAt = Date.now();
+        __rmRecoveryT0 = Date.now();
         __rmAudioNeedsReplay = true;
         __rmDiagLog('audio resume (' + reason + ')' +
           (seq ? ' #' + seq : '') + ': states=' +
@@ -3934,7 +4089,7 @@ final class GameViewController: UIViewController,
         homeController.setLibraryStatus(message)
     }
 
-    // MARK: - Home UI (v1.26 读取 / 设置）
+    // MARK: - Home UI (v1.26 游戏库 / 设置）
 
     private func buildHome() {
         homeController = HomeViewController()
@@ -3992,7 +4147,7 @@ final class GameViewController: UIViewController,
         }
     }
 
-    /// 读取 tab "继续游戏": start the selected game, or
+    /// 游戏库 tab "继续游戏": start the selected game, or
     /// just reveal it if the page is already running.
     func continueGame() {
         if isGameRunning && pageLoaded {
@@ -4050,8 +4205,12 @@ final class GameViewController: UIViewController,
         } else {
             let saved = UserDefaults.standard.string(
                 forKey: "lastDiagnosticsText")
-            simpleAlert(title: "诊断信息",
-                        message: saved ?? "还没有导入过游戏。")
+            var message = saved ?? "还没有导入过游戏。"
+            if let cover = GameStore.shared
+                .lastCoverDiagnostic {
+                message += "\n封面：\(cover)"
+            }
+            simpleAlert(title: "诊断信息", message: message)
         }
     }
 
@@ -4122,7 +4281,7 @@ final class GameViewController: UIViewController,
         guard isGameRunning && pageLoaded else {
             simpleAlert(
                 title: "作弊菜单",
-                message: "先在「读取」里开始游戏，" +
+                message: "先在「游戏库」里开始游戏，" +
                     "作弊菜单在游戏内打开。")
             return
         }
@@ -4166,6 +4325,13 @@ final class GameViewController: UIViewController,
         present(picker, animated: true)
     }
 
+    /// Discovery progress (v2.4): the "正在自动查找…"
+    /// status used to linger forever after a successful
+    /// find (nothing cleared it). Now it clears when the
+    /// search ends, and a long search says so instead of
+    /// looking stuck.
+    private var discoveryToken = 0
+
     func documentPicker(_ controller: UIDocumentPickerViewController,
                         didPickDocumentsAt urls: [URL]) {
         guard let picked = urls.first else { return }
@@ -4173,11 +4339,30 @@ final class GameViewController: UIViewController,
         GameStore.shared.beginAccessing(picked)
         showImport(message: "正在自动查找游戏根目录…")
         homeController.setLibraryBusy(true)
+        discoveryToken += 1
+        let token = discoveryToken
+        let started = Date()
+        for hintAt in [8.0, 25.0] {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + hintAt) { [weak self] in
+                guard let self = self,
+                      self.discoveryToken == token else {
+                    return
+                }
+                let secs = Int(Date()
+                    .timeIntervalSince(started))
+                self.homeController.setLibraryStatus(
+                    "还在查找游戏根目录…（已 \(secs) 秒，"
+                    + "文件很多或 iCloud 未下载完时会慢一些）")
+            }
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let candidates = GameStore.shared.discoverCandidates(in: picked)
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                self.discoveryToken += 1
                 self.homeController.setLibraryBusy(false)
+                self.homeController.setLibraryStatus(nil)
                 self.handle(candidates: candidates, picked: picked)
             }
         }
@@ -4210,6 +4395,8 @@ final class GameViewController: UIViewController,
     }
 
     private func confirm(candidate: GameCandidate, picked: URL) {
+        homeController.setLibraryStatus(nil)
+        homeController.setLibraryBusy(false)
         lastCandidate = candidate
         GameStore.shared.save(pickedFolder: picked,
                               gameRootRelativePath: candidate.relativePath,
@@ -4889,7 +5076,23 @@ final class GameViewController: UIViewController,
         NSLog("RMPlayer: \(line)")
     }
 
+    /// Log foreground-trigger -> audible elapsed once per
+    /// cycle (v2.4) and clear the cycle timestamp.
+    private func logAudioRecoveryElapsed(via: String) {
+        guard let started = audioRecoveryStartedAt else {
+            return
+        }
+        audioRecoveryStartedAt = nil
+        let ms = Int(Date().timeIntervalSince(started)
+            * 1000)
+        recordNativeDiagnostic(
+            "audio recovery elapsed=\(ms)ms via=\(via)")
+    }
+
     func scheduleAudioRecovery(reason: String) {
+        if audioRecoveryStartedAt == nil {
+            audioRecoveryStartedAt = Date()
+        }
         nativeAudio.resumeForForeground()
         // A foreground signal ends the background cycle for
         // the standard-pause strategy; the next resign must
@@ -4908,11 +5111,28 @@ final class GameViewController: UIViewController,
         AppDelegate.activatePlaybackAudioSessionWithRetries()
         audioRecoverySequence += 1
         let seq = audioRecoverySequence
+        // v2.4 fast path: this game proved the WebAudio
+        // route dies on backgrounding and native takeover
+        // is the fix (remembered per game). Go straight to
+        // native; first nudge almost immediately instead
+        // of after the 0.2s hand-back wait. The second
+        // nudge stays as a safety net (JS dedupes: active
+        // -> resume only, pending -> ignored).
+        let identity = GameStore.shared.identitySeed
+        let fastNative = nativeAudioFallbackEnabled
+            && pageLoaded && isGameRunning
+            && NativeAudioMemory.isRemembered(
+                identity: identity)
         recordNativeDiagnostic(
             "native trigger #\(seq) \(reason) session=" +
             "\(sessionOK ? "ok" : "FAIL") route=" +
-            AppDelegate.audioRouteDescription())
-        for (index, delay) in [0.2, 1.2].enumerated() {
+            AppDelegate.audioRouteDescription() +
+            (fastNative
+                ? " fastNative=remembered(\(identity ?? "?"))"
+                : ""))
+        let delays: [Double] = fastNative
+            ? [0.05, 1.2] : [0.2, 1.2]
+        for (index, delay) in delays.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 [weak self] in
                 guard let self = self, let webView = self.webView
@@ -4925,11 +5145,14 @@ final class GameViewController: UIViewController,
                 // result/error/no-ack are recorded natively and
                 // included in the copied diagnostics log.
                 var completed = false
+                let entryFn = fastNative
+                    ? "__rmFastNativeResume"
+                    : "__rmResumeAudio"
                 let js = "window.__rmDiag && window.__rmDiag(" +
                     "'native trigger #\(seq) \(reason) session=" +
                     "\(sessionOK ? "ok" : "FAIL")');" +
-                    "(window.__rmResumeAudio ? " +
-                    "window.__rmResumeAudio('\(reason)', \(seq)) " +
+                    "(window.\(entryFn) ? " +
+                    "window.\(entryFn)('\(reason)', \(seq)) " +
                     ": 'missing __rmResumeAudio');"
                 webView.evaluateJavaScript(js) { [weak self] result, error in
                     completed = true
@@ -5171,6 +5394,7 @@ final class GameViewController: UIViewController,
                     recordNativeDiagnostic(
                         "audio JS confirmed output via=\(via); " +
                         "stopping keep-alive")
+                    logAudioRecoveryElapsed(via: via)
                     stopBackgroundKeepAliveIfNeeded()
                 case "native-fallback-start":
                     let why = payload["why"] as? String ?? "?"
@@ -5191,6 +5415,26 @@ final class GameViewController: UIViewController,
                             }
                             if ok {
                                 self.stopBackgroundKeepAliveIfNeeded()
+                                self.logAudioRecoveryElapsed(
+                                    via: "native-fallback(\(why))")
+                                // Full proof chain only:
+                                // peak=0 + hard reset +
+                                // still silent + native now
+                                // playing. Remember it so
+                                // the next foreground return
+                                // takes the fast path.
+                                if why == "peak-zero-after-hard-reset" {
+                                    let identity = GameStore
+                                        .shared.identitySeed
+                                    NativeAudioMemory.record(
+                                        identity: identity)
+                                    self.recordNativeDiagnostic(
+                                        "native audio memory "
+                                        + "recorded for "
+                                        + "\(identity ?? "?")"
+                                        + " (next foreground "
+                                        + "return: fast path)")
+                                }
                             }
                             let safeDetail = detail
                                 .replacingOccurrences(
@@ -5321,7 +5565,12 @@ final class GameViewController: UIViewController,
             "防息屏=\(keepAwakeEnabled ? "开" : "关") " +
             "声音策略=\(audioBackgroundStrategyName) " +
             "原生兜底=\(nativeAudioFallbackEnabled ? "自动" : "关")" +
-            "（\(nativeAudio.statusSummary)）\n" +
+            "（\(nativeAudio.statusSummary)）" +
+            " 兜底记忆=\(nativeAudioMemoryEnabled ? "开" : "关")" +
+            "(\(nativeAudioMemoryCount)个游戏" +
+            (NativeAudioMemory.isRemembered(
+                identity: GameStore.shared.identitySeed)
+                ? ",本游戏已记住" : "") + ")\n" +
             "内存快照：\(memorySummaryText())" +
             (jsMemory.isEmpty ? "" : " JS: \(jsMemory)") +
             "（壳=壳进程 footprint，缓存为 JS 估算，" +
